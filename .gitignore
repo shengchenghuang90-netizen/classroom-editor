@@ -1,0 +1,4 @@
+src-tauri/target/
+*.zip
+*.dmg
+.DS_Store

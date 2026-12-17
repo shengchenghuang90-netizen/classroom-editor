@@ -1,0 +1,61 @@
+name: Release Classroom Editor
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Install Tauri CLI
+        shell: pwsh
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Build Windows installer
+        shell: pwsh
+        run: cargo tauri build --bundles nsis
+      - name: Upload Windows asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("v")) { $tag = "v0.1.0" }
+          $exe = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" | Select-Object -First 1
+          Copy-Item $exe.FullName "classroom-editor-windows-setup.exe"
+          if (-not (gh release view $tag 2>$null)) {
+            gh release create $tag --title "課堂剪輯 $tag" --notes "自動建置版本 $tag"
+          }
+          gh release upload $tag "classroom-editor-windows-setup.exe" --clobber
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Build macOS app
+        run: cargo tauri build --bundles app
+      - name: Package & Upload macOS asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          [[ "$TAG" == v* ]] || TAG="v0.1.0"
+          ditto -c -k --sequesterRsrc --keepParent "src-tauri/target/release/bundle/macos/課堂剪輯.app" "classroom-editor-macos.zip"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "課堂剪輯 $TAG" --notes "自動建置版本 $TAG"
+          gh release upload "$TAG" "classroom-editor-macos.zip" --clobber

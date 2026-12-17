@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>課堂剪輯</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!-- 第一次設定 -->
+<section id="setup" class="hidden">
+  <div class="setup-card">
+    <h1>第一次使用設定</h1>
+    <ol class="steps"><li data-s="1">檢查電腦</li><li data-s="2">安裝工具</li><li data-s="3">登入 Codex</li><li data-s="4">存放位置</li></ol>
+
+    <div class="pane" data-p="1">
+      <p class="lead">先看看這台電腦適合哪一種語音轉文字模型。</p>
+      <table id="sysTable" class="kv"><tr><td>檢查中…</td></tr></table>
+      <div id="sysVerdict" class="verdict"></div>
+      <div id="modelChoices" class="choices"></div>
+      <div class="actions"><button id="toStep2" class="primary" disabled>下一步</button></div>
+    </div>
+
+    <div class="pane" data-p="2">
+      <p class="lead">需要下載以下工具，只要下載一次。</p>
+      <ul id="installList" class="install"></ul>
+      <div class="actions"><button id="back1">上一步</button><button id="doInstall" class="primary">開始下載</button></div>
+    </div>
+
+    <div class="pane" data-p="3">
+      <p class="lead">App 用 Codex 幫忙審稿。請用 ChatGPT 帳號登入一次。</p>
+      <div id="loginState" class="verdict"></div>
+      <div class="actions"><button id="doLogin">登入 Codex</button><button id="toStep4" class="primary" disabled>下一步</button></div>
+    </div>
+
+    <div class="pane" data-p="4">
+      <p class="lead">處理好的影片要放在哪個資料夾？</p>
+      <div class="pathbox"><span id="workDir"></span><button id="pickDir">更換</button></div>
+      <p class="lead">要上傳的影片和字幕放哪裡？每部影片會用影片檔名建一個資料夾，裡面只有影片（.mp4）和字幕（.srt）。</p>
+      <div class="pathbox"><span id="outDir"></span><button id="pickOut">更換</button></div>
+      <div class="actions"><button id="finish" class="primary">完成設定</button></div>
+    </div>
+  </div>
+</section>
+
+<!-- 主畫面 -->
+<section id="main" class="hidden">
+  <header>
+    <div class="brand"><img src="icon.png" alt=""><span>課堂剪輯</span></div>
+    <div class="hdr-right">
+      <span id="codexQuota" class="quota" title="點擊重新整理 Codex 剩餘額度">Codex 額度：讀取中…</span>
+      <label>AI 模型 <select id="aiModel"></select></label>
+      <button id="openKb" class="ghost" title="管理校稿規則、專有名詞／公式知識庫或匯入講義 PDF">知識庫</button>
+      <button id="checkUpdate" class="ghost" title="從 GitHub 檢查並安裝最新版本">檢查更新</button>
+      <button id="openOut" class="ghost" title="打開要上傳的影片與字幕">上傳資料夾</button>
+      <button id="changeOut" class="ghost" title="更換上傳資料夾">更換</button>
+      <button id="openSetup" class="ghost" title="重新設定">設定</button>
+    </div>
+  </header>
+  <div class="layout">
+    <aside>
+      <div id="drop" class="drop">
+        <div class="drop-big">＋</div>
+        <div>把上課影片拖到這裡</div>
+        <div class="muted">或點這裡選擇（可一次多部）</div>
+      </div>
+      <ul id="jobs" class="jobs"></ul>
+      <button id="startBtn" class="primary big" disabled>開始處理</button>
+    </aside>
+
+    <main>
+      <div class="player-wrap">
+        <div class="src-tabs">
+          <button data-src="muted">成品（消音）</button>
+          <button data-src="preview">字幕版</button>
+          <button data-src="original">原聲</button>
+          <span class="spacer"></span>
+          <button id="openOutJob" class="ghost">開啟上傳檔</button>
+          <button id="openFolder" class="ghost">開啟工作資料夾</button>
+        </div>
+        <video id="video" controls preload="metadata"></video>
+        <div id="srcHint" class="src-hint"></div>
+      </div>
+      <div class="mute-panel">
+        <div class="panel-title">
+          <span>消音清單 <b id="muteCount"></b></span>
+          <button id="applyKeeps" class="primary small hidden">輸出影片</button>
+        </div>
+        <ul id="mutes" class="mutes"><li class="empty">處理完成後會列在這裡</li></ul>
+      </div>
+    </main>
+
+    <section class="lyrics-panel">
+      <div class="panel-title"><span>逐字稿</span><span id="jobStage" class="muted"></span></div>
+      <div id="selBar" class="sel-bar">
+        <span id="selInfo" class="muted">拖曳滑選多句可重校／重轉錄；雙擊可改字</span>
+        <span id="selBtns" class="sel-btns hidden">
+          <button id="btnReproof" class="small">AI 重校</button>
+          <button id="btnRetrans" class="small">重新轉錄</button>
+          <button id="btnSelMute" class="small">這段消音</button>
+          <button id="btnSelClear" class="small ghost">取消</button>
+        </span>
+      </div>
+      <div id="lyrics" class="lyrics"><div class="empty">選一部影片，或拖入新影片開始</div></div>
+      <div class="chat-bar">
+        <div id="chatReply" class="chat-reply hidden"></div>
+        <div class="chat-row">
+          <button id="chatMic" class="mic-btn" title="按一下開始講話，再按一下結束並轉成文字" aria-label="語音輸入"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg></button>
+          <input id="chatInput" type="text" placeholder="跟 Codex 說要改哪裡（例：05:12 是波耳、12:30-12:45 消音）">
+          <button id="chatSend" class="primary small">送出</button>
+        </div>
+      </div>
+    </section>
+  </div>
+</section>
+
+<!-- 知識庫彈窗 -->
+<div id="kbModal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-hdr">
+      <b>課程知識庫（名詞／公式）</b>
+      <button id="kbImportPdf" class="primary small">匯入講義 PDF</button>
+    </div>
+    <div id="kbStatus" class="muted" style="margin-bottom:8px">所有影片校稿都會參考這裡，每次校稿也會自動補充新詞。</div>
+    <div class="kb-voice-box">
+      <button id="kbMic" class="mic-btn" title="按一下開始講話，再按一下結束並轉成文字" aria-label="語音輸入"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg></button>
+      <input id="kbVoiceInput" type="text" placeholder="點麥克風直接說（例：老師有時會講台語要分辨、巴爾麥系是巴耳末系）">
+      <button id="kbVoiceImport" class="primary small">AI 匯入</button>
+    </div>
+    <label class="kb-lbl">校稿規則（台語分辨、老師口音與慣例，一行一條）
+      <textarea id="kbRules" rows="4" placeholder="例如：&#10;老師有時會講台語，需分辨台語口語並正確轉寫&#10;老師念巴爾麥系時其實是指巴耳末系"></textarea>
+    </label>
+    <label class="kb-lbl">專有名詞、化學式／公式、符號（一行一項）
+      <textarea id="kbTerms" rows="6" placeholder="例如：&#10;波耳氫原子模型&#10;巴耳末系&#10;1s2 2s2 2p6&#10;類題 4-1"></textarea>
+    </label>
+    <label class="kb-lbl">常見語音誤辨對照（每次 AI 校稿會自動補充，也可手打增刪）
+      <textarea id="kbMishears" rows="4" placeholder="例如：&#10;巴爾麥系 -> 巴耳末系&#10;內題四支 -> 類題 4 之 1"></textarea>
+    </label>
+    <div id="kbSources" class="muted" style="font-size:12px;margin-top:6px"></div>
+    <div class="actions" style="margin-top:14px">
+      <button id="kbClose">關閉</button>
+      <button id="kbSave" class="primary">儲存知識庫</button>
+    </div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
