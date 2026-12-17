@@ -41,6 +41,18 @@ pub struct ToolStatus {
     pub codex: bool,
 }
 
+#[derive(Serialize, Clone)]
+pub struct UpdateItem {
+    pub id: String,
+    pub name: String,
+    pub current: String,
+    pub latest: String,
+    pub has_update: bool,
+    pub can_update: bool,
+    pub notes: String,
+    pub download_url: Option<String>,
+}
+
 impl Tools {
     pub fn dir(&self) -> PathBuf { self.base.join("tools") }
     pub fn models_dir(&self) -> PathBuf { self.base.join("models") }
@@ -123,6 +135,108 @@ impl Tools {
         };
         let _ = fs::remove_dir_all(&tmp);
         r
+    }
+
+    pub fn save_tool_ver(&self, key: &str, ver: &str) {
+        if ver.trim().is_empty() { return; }
+        let p = self.base.join("tool_versions.json");
+        let mut v: serde_json::Value = fs::read(&p).ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        v[key] = serde_json::json!(ver.trim());
+        let _ = fs::write(&p, serde_json::to_string_pretty(&v).unwrap_or_default());
+    }
+
+    fn saved_tool_ver(&self, key: &str) -> Option<String> {
+        let v: serde_json::Value = fs::read(self.base.join("tool_versions.json")).ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())?;
+        v[key].as_str().map(String::from).filter(|s| !s.is_empty())
+    }
+
+    fn cmd_ver(&self, bin: Option<PathBuf>, arg: &str) -> Option<String> {
+        let p = bin?;
+        let o = cmd(p).arg(arg).stdin(std::process::Stdio::null()).output().ok()?;
+        let s = String::from_utf8_lossy(&o.stdout);
+        let first = s.lines().next().unwrap_or("").trim();
+        if first.is_empty() { None } else { Some(first.to_string()) }
+    }
+
+    /// 檢查四個工具（Codex / Whisper / FFmpeg / 轉錄模型）的目前版本與官方最新版。
+    pub fn check_tool_updates(&self, model_id: &str) -> Vec<UpdateItem> {
+        let mut out = vec![];
+
+        // 1. Codex (openai/codex)
+        let cur_codex = self.cmd_ver(self.codex(), "--version")
+            .and_then(|s| extract_semver(&s))
+            .or_else(|| self.saved_tool_ver("codex"))
+            .unwrap_or_else(|| if self.codex().is_some() { "已安裝".into() } else { "未安裝".into() });
+        let (lat_codex, note_codex) = github_release_info("openai/codex", None)
+            .map(|(t, b)| (clean_tag(&t), summarize_notes(&b)))
+            .unwrap_or_else(|e| ("無法查詢".into(), e));
+        let codex_upd = is_newer(&lat_codex, &cur_codex) || cur_codex == "未安裝";
+        out.push(UpdateItem {
+            id: "codex".into(),
+            name: "Codex（AI 審稿與校稿）".into(),
+            current: cur_codex,
+            latest: lat_codex,
+            has_update: codex_upd,
+            can_update: true,
+            notes: if note_codex.is_empty() { "來自 GitHub openai/codex 最新發行版。".into() } else { note_codex },
+            download_url: None,
+        });
+
+        // 2. Whisper (ggml-org/whisper.cpp)
+        let cur_w = self.saved_tool_ver("whisper")
+            .unwrap_or_else(|| if self.whisper().is_some() { "已安裝".into() } else { "未安裝".into() });
+        let (lat_w, note_w) = github_release_info("ggml-org/whisper.cpp", Some("whisper-blas-bin-x64.zip"))
+            .map(|(t, b)| (clean_tag(&t), summarize_notes(&b)))
+            .unwrap_or_else(|e| ("無法查詢".into(), e));
+        let w_upd = is_newer(&lat_w, &cur_w) || cur_w == "未安裝";
+        out.push(UpdateItem {
+            id: "whisper".into(),
+            name: "Whisper（本地語音轉文字）".into(),
+            current: cur_w,
+            latest: lat_w,
+            has_update: w_upd && cfg!(windows),
+            can_update: cfg!(windows),
+            notes: if !cfg!(windows) {
+                format!("Mac 版由本機環境管理。{}", if note_w.is_empty() { String::new() } else { format!("最新版摘要：{note_w}") })
+            } else if note_w.is_empty() {
+                "來自 GitHub ggml-org/whisper.cpp 最新 Windows 發行版。".into()
+            } else { note_w },
+            download_url: None,
+        });
+
+        // 3. FFmpeg
+        let cur_ff = self.cmd_ver(self.ffmpeg(), "-version")
+            .and_then(|s| s.split_whitespace().nth(2).map(String::from))
+            .unwrap_or_else(|| if self.ffmpeg().is_some() { "已安裝".into() } else { "未安裝".into() });
+        out.push(UpdateItem {
+            id: "ffmpeg".into(),
+            name: "FFmpeg（剪輯、消音與燒字幕）".into(),
+            current: cur_ff.clone(),
+            latest: "官方最新正式版".into(),
+            has_update: cur_ff == "未安裝",
+            can_update: true,
+            notes: "來源為官方編譯站（Windows: gyan.dev／macOS: martin-riedl.de），可隨時點擊重新下載官方最新正式版。".into(),
+            download_url: None,
+        });
+
+        // 4. 轉錄模型
+        let m = model(model_id);
+        let has_m = self.model_path(model_id).is_some();
+        out.push(UpdateItem {
+            id: "model".into(),
+            name: format!("轉錄模型（{}）", m.label),
+            current: if has_m { "已安裝".into() } else { "未安裝".into() },
+            latest: "固定權重".into(),
+            has_update: !has_m,
+            can_update: !has_m,
+            notes: "來源為 Hugging Face（ggerganov/whisper.cpp），模型為固定權重檔平時不需更新；若要改選其他模型請點右上角「設定」。".into(),
+            download_url: None,
+        });
+
+        out
     }
 
     fn install_ffmpeg(&self, tmp: &Path, progress: &dyn Fn(f64, &str)) -> Result<(), String> {
@@ -212,6 +326,77 @@ pub fn find_rec(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
 /// 用系統內建 tar 解壓（Windows 10 以上與 macOS 都有，可解 zip）。
 fn untar(archive: &Path, dest: &Path) -> Result<(), String> {
     run_out(cmd("tar").arg("-xf").arg(archive).arg("-C").arg(dest)).map(|_| ())
+}
+
+/// 取得 GitHub 最新（或含指定 asset）Release 的 (tag_name, body)。
+fn github_release_info(repo: &str, asset: Option<&str>) -> Result<(String, String), String> {
+    let url = if asset.is_some() {
+        format!("https://api.github.com/repos/{repo}/releases?per_page=10")
+    } else {
+        format!("https://api.github.com/repos/{repo}/releases/latest")
+    };
+    let v: serde_json::Value = ureq::get(&url)
+        .set("User-Agent", "classroom-editor")
+        .set("Accept", "application/vnd.github+json")
+        .call().map_err(|e| format!("連不上 GitHub：{e}"))?
+        .into_json().map_err(|e| e.to_string())?;
+    let rels = if v.is_array() { v.as_array().cloned().unwrap_or_default() } else { vec![v] };
+    for r in rels {
+        if let Some(a_name) = asset {
+            let hit = r["assets"].as_array().map(|a| a.iter().any(|x| x["name"] == a_name)).unwrap_or(false);
+            if !hit { continue; }
+        }
+        let tag = r["tag_name"].as_str().unwrap_or("").to_string();
+        let body = r["body"].as_str().unwrap_or("").to_string();
+        if !tag.is_empty() { return Ok((tag, body)); }
+    }
+    Err("找不到可查詢的發行版本".into())
+}
+
+fn clean_tag(tag: &str) -> String {
+    let s = tag.trim();
+    extract_semver(s).unwrap_or_else(|| s.trim_start_matches('v').to_string())
+}
+
+fn extract_semver(s: &str) -> Option<String> {
+    for tok in s.split(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-') {
+        let t = tok.trim_start_matches("rust-v").trim_start_matches('v');
+        let parts: Vec<&str> = t.split('.').collect();
+        if parts.len() >= 2 && parts.iter().take(2).all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+            let p3 = parts.get(2).map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).unwrap_or_default();
+            return Some(if p3.is_empty() { format!("{}.{}", parts[0], parts[1]) } else { format!("{}.{}.{}", parts[0], parts[1], p3) });
+        }
+    }
+    None
+}
+
+fn parse_ver_tuple(s: &str) -> Option<(u32, u32, u32)> {
+    let sem = extract_semver(s)?;
+    let mut it = sem.split('.').map(|x| x.parse::<u32>().unwrap_or(0));
+    Some((it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0)))
+}
+
+fn is_newer(latest: &str, current: &str) -> bool {
+    match (parse_ver_tuple(latest), parse_ver_tuple(current)) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    }
+}
+
+fn summarize_notes(body: &str) -> String {
+    let mut lines = vec![];
+    for l in body.lines() {
+        let t = l.trim().trim_start_matches('#').trim();
+        if t.is_empty() || t.starts_with("![") || t.starts_with("<img") || t.starts_with("---") { continue; }
+        lines.push(t.to_string());
+        if lines.len() >= 4 { break; }
+    }
+    let joined = lines.join(" / ");
+    if joined.chars().count() > 220 {
+        format!("{}…", joined.chars().take(220).collect::<String>())
+    } else {
+        joined
+    }
 }
 
 /// 從 GitHub 發行版找下載網址。any_release=true 時找最近一個含該檔的版本。

@@ -758,47 +758,101 @@ async function toggleMic(btn, targetInput, onStatus) {
   }
 }
 
-/* ---------- GitHub 自動檢查與一鍵更新 ---------- */
-let latestUpdate = null;
+/* ---------- 整合更新中心（App 本體 + 四個核心工具） ---------- */
+let allUpdates = [];
 async function checkUpdate(silent) {
   const btn = $('#checkUpdate');
-  if (!silent) { btn.disabled = true; btn.textContent = '檢查中…'; }
+  const reBtn = $('#updRecheck');
+  if (!silent) {
+    $('#updateModal').classList.remove('hidden');
+    $('#updMeta').textContent = '正在連線 GitHub 與官方載點檢查最新版本…';
+    if (reBtn) { reBtn.disabled = true; reBtn.textContent = '檢查中…'; }
+  }
   try {
-    const u = await invoke('check_update');
-    latestUpdate = u;
-    if (u.has_update) {
+    allUpdates = await invoke('check_all_updates');
+    const cnt = allUpdates.filter(x => x.has_update).length;
+    if (cnt > 0) {
       btn.className = 'primary small';
-      btn.textContent = `更新至 v${u.latest}`;
-      btn.title = u.notes || `有新版本 v${u.latest} 可下載更新`;
-      if (!silent) await promptAndInstallUpdate(u);
+      btn.textContent = `有 ${cnt} 項更新`;
     } else {
       btn.className = 'ghost';
-      btn.textContent = `檢查更新 (v${u.current})`;
-      if (!silent) alert(`目前已是最新版本（v${u.current}）。`);
+      const appItem = allUpdates.find(x => x.id === 'app');
+      btn.textContent = `檢查更新 (${appItem?.current || ''})`;
     }
+    renderUpdateModal();
   } catch (e) {
-    if (!silent) alert('檢查更新失敗：' + e);
+    if (!silent) $('#updMeta').textContent = '檢查更新失敗：' + e;
   } finally {
-    btn.disabled = false;
+    if (reBtn) { reBtn.disabled = false; reBtn.textContent = '重新檢查'; }
   }
 }
-async function promptAndInstallUpdate(u) {
-  const note = u.notes ? `\n\n更新內容：\n${u.notes}` : '';
-  if (!u.download_url) { alert(`發現新版本 v${u.latest}，但此版本尚未附上安裝檔。${note}`); return; }
-  if (!confirm(`發現新版本 v${u.latest}（目前 v${u.current}）！${note}\n\n要現在自動下載並更新重啟嗎？`)) return;
-  const btn = $('#checkUpdate');
-  btn.disabled = true; btn.textContent = '下載更新中…';
-  try {
-    await invoke('install_update', { downloadUrl: u.download_url });
-  } catch (e) {
-    alert('自動更新失敗：' + e);
-    btn.disabled = false; btn.textContent = `更新至 v${u.latest}`;
+
+function renderUpdateModal() {
+  const ul = $('#updList');
+  if (!allUpdates.length) {
+    ul.innerHTML = '<li class="empty">尚無資料</li>';
+    return;
   }
+  const cnt = allUpdates.filter(x => x.has_update).length;
+  $('#updMeta').textContent = cnt > 0
+    ? `發現 ${cnt} 項可用更新，下方標示每個項目的版本變化與更新內容：`
+    : 'App 與主要工具皆為最新版本（FFmpeg 等隨時可手動重新下載最新正式版）。';
+  ul.innerHTML = allUpdates.map(u => `
+    <li class="upd-item ${u.has_update ? 'has' : ''}" id="upd-${u.id}">
+      <div class="upd-top">
+        <div>
+          <b>${esc(u.name)}</b>
+          <span class="upd-badge ${u.has_update ? 'new' : ''}">${u.has_update ? '有新版' : '最新'}</span>
+        </div>
+        ${u.can_update ? `<button class="small ${u.has_update ? 'primary' : ''}" data-upd-id="${u.id}">${u.id === 'app' ? '更新並重啟' : u.has_update ? '更新' : '重裝最新版'}</button>` : ''}
+      </div>
+      <div class="upd-ver">目前：${esc(u.current)} → 最新：${esc(u.latest)}</div>
+      <div class="upd-note">${esc(u.notes)}</div>
+      <div class="upd-prog hidden"><div class="bar"><i style="width:0%"></i></div><div class="upd-msg muted"></div></div>
+    </li>`).join('');
+
+  ul.querySelectorAll('button[data-upd-id]').forEach(b => b.onclick = async () => {
+    const id = b.dataset.updId;
+    const item = allUpdates.find(x => x.id === id);
+    if (!item) return;
+    if (id === 'app') {
+      if (!item.download_url) return alert('此版本尚未附上安裝檔，請稍候雲端編譯完成再試。');
+      if (!confirm(`將更新「課堂剪輯」至 ${item.latest} 並自動重新啟動，確定嗎？`)) return;
+      b.disabled = true; b.textContent = '下載更新中…';
+      try { await invoke('install_update', { downloadUrl: item.download_url }); }
+      catch (e) { alert('更新失敗：' + e); b.disabled = false; b.textContent = '更新並重啟'; }
+      return;
+    }
+    if (!confirm(`將下載並更新「${item.name}」至 ${item.latest}，確定嗎？`)) return;
+    const li = $(`#upd-${id}`);
+    const prog = li.querySelector('.upd-prog');
+    prog.classList.remove('hidden');
+    li.querySelector('.upd-msg').textContent = '開始下載…';
+    b.disabled = true; b.textContent = '更新中…';
+    try {
+      await invoke('update_tool', { what: id, latest: item.latest });
+      li.querySelector('i').style.width = '100%';
+      li.querySelector('.upd-msg').textContent = '更新完成！';
+      await checkUpdate(false);
+    } catch (e) {
+      li.querySelector('.upd-msg').textContent = '失敗：' + e;
+      b.disabled = false; b.textContent = '重試';
+    }
+  });
 }
-$('#checkUpdate').onclick = () => {
-  if (latestUpdate?.has_update) promptAndInstallUpdate(latestUpdate);
-  else checkUpdate(false);
-};
+
+listen('tool_update', e => {
+  const li = $(`#upd-${e.payload.what}`);
+  if (!li) return;
+  li.querySelector('.upd-prog').classList.remove('hidden');
+  li.querySelector('i').style.width = `${e.payload.pct}%`;
+  li.querySelector('.upd-msg').textContent = e.payload.msg;
+});
+
+$('#checkUpdate').onclick = () => checkUpdate(false);
+$('#updRecheck').onclick = () => checkUpdate(false);
+$('#updClose').onclick = () => $('#updateModal').classList.add('hidden');
+$('#updateModal').onclick = ev => { if (ev.target.id === 'updateModal') $('#updateModal').classList.add('hidden'); };
 
 /* ---------- 知識庫彈窗 ---------- */
 let curKb = { version: 2, rules: [], terms: [], mishears: [], sources: [] };

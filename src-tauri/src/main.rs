@@ -36,6 +36,77 @@ fn parse_ver(s: &str) -> (u32, u32, u32) {
 }
 
 #[tauri::command]
+async fn check_all_updates(app: AppHandle) -> Result<Vec<tools::UpdateItem>, String> {
+    let st = app.state::<AppState>();
+    let tools = st.tools.clone();
+    let wm = st.cfg.lock().unwrap().whisper_model.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<tools::UpdateItem>, String> {
+        let mut items = vec![];
+        let cur = env!("CARGO_PKG_VERSION").to_string();
+        let url = format!("https://api.github.com/repos/{DEFAULT_UPDATE_REPO}/releases/latest");
+        let app_item = match ureq::get(&url)
+            .set("User-Agent", "classroom-editor")
+            .set("Accept", "application/vnd.github+json")
+            .call()
+        {
+            Ok(resp) => {
+                let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+                let latest = v["tag_name"].as_str().unwrap_or("").trim().trim_start_matches('v').to_string();
+                let has_update = !latest.is_empty() && parse_ver(&latest) > parse_ver(&cur);
+                let notes = v["body"].as_str().unwrap_or("").trim().to_string();
+                let assets = v["assets"].as_array().cloned().unwrap_or_default();
+                let dl = assets.iter().find_map(|a| {
+                    let name = a["name"].as_str()?.to_lowercase();
+                    let u = a["browser_download_url"].as_str()?.to_string();
+                    if cfg!(target_os = "macos") && name.ends_with(".zip") { return Some(u); }
+                    if cfg!(windows) && (name.ends_with(".exe") || name.ends_with(".msi")) { return Some(u); }
+                    None
+                });
+                tools::UpdateItem {
+                    id: "app".into(),
+                    name: "課堂剪輯 App 本體".into(),
+                    current: format!("v{cur}"),
+                    latest: if latest.is_empty() { format!("v{cur}") } else { format!("v{latest}") },
+                    has_update,
+                    can_update: has_update && dl.is_some(),
+                    notes: if notes.is_empty() { "主程式介面與校稿／剪輯流程更新。".into() } else { notes },
+                    download_url: dl,
+                }
+            }
+            Err(e) => tools::UpdateItem {
+                id: "app".into(),
+                name: "課堂剪輯 App 本體".into(),
+                current: format!("v{cur}"),
+                latest: "無法查詢".into(),
+                has_update: false,
+                can_update: false,
+                notes: format!("連線 GitHub 失敗：{e}"),
+                download_url: None,
+            },
+        };
+        items.push(app_item);
+        items.extend(tools.check_tool_updates(&wm));
+        Ok(items)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn update_tool(app: AppHandle, what: String, latest: Option<String>) -> Result<String, String> {
+    let st = app.state::<AppState>();
+    let model = st.cfg.lock().unwrap().whisper_model.clone();
+    let tools = st.tools.clone();
+    let w = what.clone();
+    let a = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        tools.install(&w, &model, &|pct, msg| {
+            let _ = a.emit("tool_update", SetupEvent { what: w.clone(), pct, msg: msg.into() });
+        })?;
+        if let Some(ver) = latest { tools.save_tool_ver(&w, &ver); }
+        Ok("更新完成".to_string())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn check_update() -> Result<UpdateInfo, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let cur = env!("CARGO_PKG_VERSION").to_string();
@@ -581,7 +652,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_info, system_check, set_config, install, codex_status, codex_login, codex_models,
-            pick_folder, pick_videos, pick_pdf, get_kb, save_kb, import_pdf_kb, import_text_kb, get_codex_quota, open_url, transcribe_voice, chat_codex, check_update, install_update, finish_setup, reset_setup, list_jobs, get_job, start_jobs,
+            pick_folder, pick_videos, pick_pdf, get_kb, save_kb, import_pdf_kb, import_text_kb, get_codex_quota, open_url, transcribe_voice, chat_codex, check_update, check_all_updates, update_tool, install_update, finish_setup, reset_setup, list_jobs, get_job, start_jobs,
             apply_keeps, update_mutes, save_mutes, render_job, edit_line, reproofread_range, retranscribe_range, retry_job, open_folder, set_out_dir, open_out
         ])
         .run(tauri::generate_context!())

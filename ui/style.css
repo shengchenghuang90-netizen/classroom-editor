@@ -59,6 +59,16 @@ header{display:flex;justify-content:space-between;align-items:center;padding:10p
 .quota.low{background:var(--mute-soft);color:var(--mute)}
 .q-item{padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin-bottom:10px;background:#faf9f7}
 .q-row{display:flex;justify-content:space-between;align-items:center;font-size:14px}
+.upd-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.upd-item{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:#faf9f7}
+.upd-item.has{border-color:var(--accent);background:#f3f9f6}
+.upd-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.upd-badge{display:inline-block;font-size:11px;padding:1px 6px;border-radius:999px;margin-left:6px;background:var(--line);color:var(--sub);font-weight:600}
+.upd-badge.new{background:var(--accent);color:#fff}
+.upd-ver{font-size:12px;color:var(--sub);margin-top:4px;font-variant-numeric:tabular-nums}
+.upd-note{font-size:12px;color:var(--ink);margin-top:4px;line-height:1.45;white-space:pre-wrap}
+.upd-prog{margin-top:6px}
+.upd-msg{font-size:12px;margin-top:4px}
 .layout{flex:1;display:grid;grid-template-columns:260px 1fr 340px;gap:14px;padding:14px;min-height:0}
 aside,main,.lyrics-panel{min-height:0;display:flex;flex-direction:column;gap:12px}
 .drop{border:2px dashed #cfccc4;border-radius:14px;padding:22px 10px;text-align:center;cursor:pointer;background:var(--card);line-height:1.7}
