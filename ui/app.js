@@ -760,25 +760,43 @@ async function toggleMic(btn, targetInput, onStatus) {
 
 /* ---------- 整合更新中心（App 本體 + 四個核心工具） ---------- */
 let allUpdates = [];
-async function checkUpdate(silent) {
+const activeUpdates = new Map(); // id -> { pct, msg }
+
+function syncHeaderUpdateBtn() {
   const btn = $('#checkUpdate');
+  if (!btn) return;
+  if (activeUpdates.size > 0) {
+    let sum = 0;
+    for (const st of activeUpdates.values()) sum += st.pct || 0;
+    const pct = Math.max(0, Math.min(100, Math.round(sum / activeUpdates.size)));
+    btn.className = 'upd-btn updating';
+    btn.style.setProperty('--p', `${pct}%`);
+    btn.textContent = `更新中 ${pct}%`;
+    return;
+  }
+  btn.style.removeProperty('--p');
+  const cnt = allUpdates.filter(x => x.has_update).length;
+  if (cnt > 0) {
+    btn.className = 'primary small';
+    btn.textContent = `有 ${cnt} 項更新`;
+  } else {
+    btn.className = 'ghost';
+    const appItem = allUpdates.find(x => x.id === 'app');
+    btn.textContent = appItem?.current ? `檢查更新 (${appItem.current})` : '檢查更新';
+  }
+}
+
+async function checkUpdate(silent) {
   const reBtn = $('#updRecheck');
   if (!silent) {
     $('#updateModal').classList.remove('hidden');
+    if (allUpdates.length) renderUpdateModal();
     $('#updMeta').textContent = '正在連線 GitHub 與官方載點檢查最新版本…';
     if (reBtn) { reBtn.disabled = true; reBtn.textContent = '檢查中…'; }
   }
   try {
     allUpdates = await invoke('check_all_updates');
-    const cnt = allUpdates.filter(x => x.has_update).length;
-    if (cnt > 0) {
-      btn.className = 'primary small';
-      btn.textContent = `有 ${cnt} 項更新`;
-    } else {
-      btn.className = 'ghost';
-      const appItem = allUpdates.find(x => x.id === 'app');
-      btn.textContent = `檢查更新 (${appItem?.current || ''})`;
-    }
+    syncHeaderUpdateBtn();
     renderUpdateModal();
   } catch (e) {
     if (!silent) $('#updMeta').textContent = '檢查更新失敗：' + e;
@@ -794,62 +812,84 @@ function renderUpdateModal() {
     return;
   }
   const cnt = allUpdates.filter(x => x.has_update).length;
-  $('#updMeta').textContent = cnt > 0
-    ? `發現 ${cnt} 項可用更新，下方標示每個項目的版本變化與更新內容：`
-    : 'App 與主要工具皆為最新版本（FFmpeg 等隨時可手動重新下載最新正式版）。';
-  ul.innerHTML = allUpdates.map(u => `
+  $('#updMeta').textContent = activeUpdates.size > 0
+    ? `有 ${activeUpdates.size} 個項目正在背景下載更新（可關閉視窗，主畫面按鈕會同步顯示進度）：`
+    : cnt > 0
+      ? `發現 ${cnt} 項可用更新，下方標示每個項目的版本變化與更新內容：`
+      : 'App 與主要工具皆為最新版本（FFmpeg 等隨時可手動重新下載最新正式版）。';
+  ul.innerHTML = allUpdates.map(u => {
+    const act = activeUpdates.get(u.id);
+    const pct = act ? Math.round(act.pct || 0) : 0;
+    const btnLabel = act ? `更新中 ${pct}%` : (u.id === 'app' ? '更新並重啟' : u.has_update ? '更新' : '重裝最新版');
+    return `
     <li class="upd-item ${u.has_update ? 'has' : ''}" id="upd-${u.id}">
       <div class="upd-top">
         <div>
           <b>${esc(u.name)}</b>
-          <span class="upd-badge ${u.has_update ? 'new' : ''}">${u.has_update ? '有新版' : '最新'}</span>
+          <span class="upd-badge ${u.has_update ? 'new' : ''}">${act ? '下載中' : u.has_update ? '有新版' : '最新'}</span>
         </div>
-        ${u.can_update ? `<button class="small ${u.has_update ? 'primary' : ''}" data-upd-id="${u.id}">${u.id === 'app' ? '更新並重啟' : u.has_update ? '更新' : '重裝最新版'}</button>` : ''}
+        ${u.can_update ? `<button class="small ${u.has_update ? 'primary' : ''}" data-upd-id="${u.id}" ${act ? 'disabled' : ''}>${btnLabel}</button>` : ''}
       </div>
       <div class="upd-ver">目前：${esc(u.current)} → 最新：${esc(u.latest)}</div>
       <div class="upd-note">${esc(u.notes)}</div>
-      <div class="upd-prog hidden"><div class="bar"><i style="width:0%"></i></div><div class="upd-msg muted"></div></div>
-    </li>`).join('');
+      <div class="upd-prog ${act ? '' : 'hidden'}"><div class="bar"><i style="width:${pct}%"></i></div><div class="upd-msg muted">${esc(act?.msg || '')}</div></div>
+    </li>`;
+  }).join('');
 
   ul.querySelectorAll('button[data-upd-id]').forEach(b => b.onclick = async () => {
     const id = b.dataset.updId;
+    if (activeUpdates.has(id)) return;
     const item = allUpdates.find(x => x.id === id);
     if (!item) return;
     if (id === 'app') {
       if (!item.download_url) return alert('此版本尚未附上安裝檔，請稍候雲端編譯完成再試。');
       if (!confirm(`將更新「課堂剪輯」至 ${item.latest} 並自動重新啟動，確定嗎？`)) return;
-      b.disabled = true; b.textContent = '下載更新中…';
-      try { await invoke('install_update', { downloadUrl: item.download_url }); }
-      catch (e) { alert('更新失敗：' + e); b.disabled = false; b.textContent = '更新並重啟'; }
+      activeUpdates.set('app', { pct: 0, msg: '開始下載更新檔…' });
+      syncHeaderUpdateBtn(); renderUpdateModal();
+      try {
+        await invoke('install_update', { downloadUrl: item.download_url });
+      } catch (e) {
+        activeUpdates.delete('app');
+        syncHeaderUpdateBtn(); renderUpdateModal();
+        alert('更新失敗：' + e);
+      }
       return;
     }
     if (!confirm(`將下載並更新「${item.name}」至 ${item.latest}，確定嗎？`)) return;
-    const li = $(`#upd-${id}`);
-    const prog = li.querySelector('.upd-prog');
-    prog.classList.remove('hidden');
-    li.querySelector('.upd-msg').textContent = '開始下載…';
-    b.disabled = true; b.textContent = '更新中…';
+    activeUpdates.set(id, { pct: 0, msg: '開始下載…' });
+    syncHeaderUpdateBtn(); renderUpdateModal();
     try {
       await invoke('update_tool', { what: id, latest: item.latest });
-      li.querySelector('i').style.width = '100%';
-      li.querySelector('.upd-msg').textContent = '更新完成！';
-      await checkUpdate(false);
+      activeUpdates.delete(id);
+      syncHeaderUpdateBtn();
+      await checkUpdate($('#updateModal').classList.contains('hidden'));
     } catch (e) {
-      li.querySelector('.upd-msg').textContent = '失敗：' + e;
-      b.disabled = false; b.textContent = '重試';
+      activeUpdates.delete(id);
+      syncHeaderUpdateBtn(); renderUpdateModal();
+      const li = $(`#upd-${id}`);
+      if (li) { li.querySelector('.upd-prog').classList.remove('hidden'); li.querySelector('.upd-msg').textContent = '失敗：' + e; }
     }
   });
 }
 
 listen('tool_update', e => {
-  const li = $(`#upd-${e.payload.what}`);
+  const { what, pct, msg } = e.payload;
+  activeUpdates.set(what, { pct, msg });
+  syncHeaderUpdateBtn();
+  const li = $(`#upd-${what}`);
   if (!li) return;
   li.querySelector('.upd-prog').classList.remove('hidden');
-  li.querySelector('i').style.width = `${e.payload.pct}%`;
-  li.querySelector('.upd-msg').textContent = e.payload.msg;
+  li.querySelector('i').style.width = `${pct}%`;
+  li.querySelector('.upd-msg').textContent = msg;
+  const b = li.querySelector(`button[data-upd-id="${what}"]`);
+  if (b) { b.disabled = true; b.textContent = `更新中 ${Math.round(pct)}%`; }
 });
 
-$('#checkUpdate').onclick = () => checkUpdate(false);
+$('#checkUpdate').onclick = () => {
+  $('#updateModal').classList.remove('hidden');
+  if (allUpdates.length) renderUpdateModal();
+  if (activeUpdates.size === 0) checkUpdate(false);
+};
 $('#updRecheck').onclick = () => checkUpdate(false);
 $('#updClose').onclick = () => $('#updateModal').classList.add('hidden');
 $('#updateModal').onclick = ev => { if (ev.target.id === 'updateModal') $('#updateModal').classList.add('hidden'); };

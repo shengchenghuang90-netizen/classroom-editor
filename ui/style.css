@@ -69,6 +69,7 @@ header{display:flex;justify-content:space-between;align-items:center;padding:10p
 .upd-note{font-size:12px;color:var(--ink);margin-top:4px;line-height:1.45;white-space:pre-wrap}
 .upd-prog{margin-top:6px}
 .upd-msg{font-size:12px;margin-top:4px}
+button.upd-btn.updating{position:relative;padding:4px 12px;font-size:13px;font-weight:600;border-color:var(--accent);color:#153d32;font-variant-numeric:tabular-nums;background:linear-gradient(90deg, rgba(47,111,94,.42) var(--p,0%), var(--accent-soft) var(--p,0%));transition:background .2s}
 .layout{flex:1;display:grid;grid-template-columns:260px 1fr 340px;gap:14px;padding:14px;min-height:0}
 aside,main,.lyrics-panel{min-height:0;display:flex;flex-direction:column;gap:12px}
 .drop{border:2px dashed #cfccc4;border-radius:14px;padding:22px 10px;text-align:center;cursor:pointer;background:var(--card);line-height:1.7}

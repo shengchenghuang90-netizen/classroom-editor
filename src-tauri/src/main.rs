@@ -8,8 +8,9 @@ mod util;
 
 use pipeline::{Job, D_FULL, D_MUTE, D_ORIG, D_RAW, F_COMPARE, F_FIXES, F_LIST_JSON, F_MUTED, F_PREVIEW, F_RAW_JSON};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -93,17 +94,27 @@ async fn check_all_updates(app: AppHandle) -> Result<Vec<tools::UpdateItem>, Str
 #[tauri::command]
 async fn update_tool(app: AppHandle, what: String, latest: Option<String>) -> Result<String, String> {
     let st = app.state::<AppState>();
+    {
+        let mut u = st.updating.lock().unwrap();
+        if !u.insert(what.clone()) {
+            return Err("此項目正在下載更新中，請稍候完成。".into());
+        }
+    }
     let model = st.cfg.lock().unwrap().whisper_model.clone();
     let tools = st.tools.clone();
     let w = what.clone();
     let a = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        tools.install(&w, &model, &|pct, msg| {
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let r = tools.install(&w, &model, &|pct, msg| {
             let _ = a.emit("tool_update", SetupEvent { what: w.clone(), pct, msg: msg.into() });
-        })?;
-        if let Some(ver) = latest { tools.save_tool_ver(&w, &ver); }
-        Ok("更新完成".to_string())
-    }).await.map_err(|e| e.to_string())?
+        });
+        if r.is_ok() {
+            if let Some(ver) = latest { tools.save_tool_ver(&w, &ver); }
+        }
+        r.map(|_| "更新完成".to_string())
+    }).await.map_err(|e| e.to_string()).and_then(|r| r);
+    app.state::<AppState>().updating.lock().unwrap().remove(&what);
+    res
 }
 
 #[tauri::command]
@@ -152,20 +163,46 @@ async fn check_update() -> Result<UpdateInfo, String> {
 
 #[tauri::command]
 async fn install_update(app: AppHandle, download_url: String) -> Result<String, String> {
+    {
+        let st = app.state::<AppState>();
+        let mut u = st.updating.lock().unwrap();
+        if !u.insert("app".into()) {
+            return Err("App 正在下載更新中，請稍候完成。".into());
+        }
+    }
     let base = app.state::<AppState>().tools.base.clone();
     let app_handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+    let res = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let emit_p = |pct: f64, msg: &str| {
+            let _ = app_handle.emit("tool_update", SetupEvent { what: "app".into(), pct, msg: msg.into() });
+        };
         let tmp = base.join("_update_tmp");
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
         let zip_path = tmp.join(if cfg!(windows) { "update_installer.exe" } else { "update.zip" });
+        emit_p(0.0, "連線下載新版中…");
         let resp = ureq::get(&download_url)
             .set("User-Agent", "classroom-editor")
             .call().map_err(|e| format!("下載更新檔失敗：{e}"))?;
+        let total: f64 = resp.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0.0);
         let mut rd = resp.into_reader();
         let mut f = fs::File::create(&zip_path).map_err(|e| e.to_string())?;
-        std::io::copy(&mut rd, &mut f).map_err(|e| format!("寫入更新檔失敗：{e}"))?;
+        let mut buf = vec![0u8; 1 << 16];
+        let mut got = 0f64;
+        let mut last = std::time::Instant::now();
+        loop {
+            let n = rd.read(&mut buf).map_err(|e| format!("下載中斷：{e}"))?;
+            if n == 0 { break; }
+            f.write_all(&buf[..n]).map_err(|e| format!("寫入更新檔失敗：{e}"))?;
+            got += n as f64;
+            if last.elapsed().as_millis() > 200 {
+                last = std::time::Instant::now();
+                let pct = if total > 0.0 { (got / total * 95.0).min(95.0) } else { 50.0 };
+                emit_p(pct, &format!("已下載 {:.1} / {:.1} MB", got / 1048576.0, total / 1048576.0));
+            }
+        }
         drop(f);
+        emit_p(98.0, "正在安裝新版並重新啟動…");
 
         #[cfg(target_os = "macos")]
         {
@@ -182,20 +219,23 @@ async fn install_update(app: AppHandle, download_url: String) -> Result<String, 
             util::run_out(cmd("ditto").arg(&new_app).arg(&target))
                 .map_err(|e| format!("覆蓋 /Applications/課堂剪輯.app 失敗：{e}"))?;
             let _ = fs::remove_dir_all(&tmp);
-            // 延遲 0.5 秒開啟新版並關閉舊版
+            emit_p(100.0, "更新完成，正在重新啟動…");
             let _ = cmd("sh").args(["-c", "sleep 0.6 && open -n \"/Applications/課堂剪輯.app\""]).spawn();
             app_handle.exit(0);
             return Ok("已更新完成，正在重新啟動…".into());
         }
         #[cfg(windows)]
         {
+            emit_p(100.0, "正在啟動新版安裝程式…");
             let _ = cmd("cmd").args(["/C", "start", ""]).arg(&zip_path).spawn();
             app_handle.exit(0);
             return Ok("已啟動新版安裝程式…".into());
         }
         #[allow(unreachable_code)]
         Ok("更新完成".into())
-    }).await.map_err(|e| e.to_string())?
+    }).await.map_err(|e| e.to_string()).and_then(|r| r);
+    app.state::<AppState>().updating.lock().unwrap().remove("app");
+    res
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -220,6 +260,7 @@ struct AppState {
     cfg: Mutex<Config>,
     queue: Mutex<VecDeque<(String, TaskKind)>>,
     running: Mutex<bool>,
+    updating: Mutex<HashSet<String>>,
 }
 
 impl AppState {
@@ -639,7 +680,7 @@ fn main() {
             if cfg.out_dir.is_empty() {
                 cfg.out_dir = util::home().join("Documents").join("課堂影片－上傳").to_string_lossy().into_owned();
             }
-            app.manage(AppState { tools, cfg: Mutex::new(cfg), queue: Mutex::new(VecDeque::new()), running: Mutex::new(false) });
+            app.manage(AppState { tools, cfg: Mutex::new(cfg), queue: Mutex::new(VecDeque::new()), running: Mutex::new(false), updating: Mutex::new(HashSet::new()) });
             #[cfg(debug_assertions)]
             if let Ok(p) = std::env::var("CE_AUTORUN") {
                 let h = app.handle().clone();
