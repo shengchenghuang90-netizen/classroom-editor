@@ -615,14 +615,26 @@ $('#video').addEventListener('timeupdate', () => {
   $$('#mutes li[data-no]').forEach(li => { const m = detail.mutes.find(x => x.no === +li.dataset.no); li.classList.toggle('cur', t >= m.start && t <= m.end); });
 });
 
-/* ---------- Codex 即時剩餘額度 ---------- */
+/* ---------- Codex 即時剩餘額度與詳情彈窗 ---------- */
+let lastQuota = null;
+function fmtResetDetail(ts) {
+  if (!ts) return '尚未開始計算或已重置';
+  const d = new Date(ts * 1000);
+  const diff = Math.max(0, Math.floor((ts * 1000 - Date.now()) / 60000));
+  const abs = d.toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  if (diff <= 0) return `已於 ${abs} 重置`;
+  const days = Math.floor(diff / 1440), hrs = Math.floor((diff % 1440) / 60), mins = diff % 60;
+  const rel = days > 0 ? `${days} 天 ${hrs} 小時` : hrs > 0 ? `${hrs} 小時 ${mins} 分` : `${mins} 分鐘`;
+  return `重置時間：${abs}（約 ${rel} 後）`;
+}
 function renderQuota(q) {
+  lastQuota = q;
   const el = $('#codexQuota');
   if (!el) return;
   if (!q || !q.ok) {
     el.className = 'quota';
-    el.textContent = 'Codex 額度：待執行後更新';
-    el.title = '執行一次 Codex 後會即時顯示剩餘額度（點擊可重新整理）';
+    el.textContent = 'Codex 額度：無法讀取';
+    if (!$('#quotaModal').classList.contains('hidden')) renderQuotaModal();
     return;
   }
   const parts = [];
@@ -631,14 +643,48 @@ function renderQuota(q) {
   const minLeft = Math.min(q.five_hr_left ?? 100, q.week_left ?? 100);
   el.className = 'quota' + (minLeft <= 5 ? ' low' : minLeft <= 20 ? ' warn' : '');
   el.textContent = `Codex 額度：${parts.join('｜') || '正常'}`;
-  const fmtReset = ts => ts ? new Date(ts * 1000).toLocaleString('zh-TW', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
-  el.title = `方案：${q.plan || 'Codex'}\n5 小時額度重置：${fmtReset(q.five_hr_reset)}\n每週額度重置：${fmtReset(q.week_reset)}\n（點擊立即刷新）`;
+  if (!$('#quotaModal').classList.contains('hidden')) renderQuotaModal();
+}
+function renderQuotaModal() {
+  const q = lastQuota;
+  if (!q || !q.ok) {
+    $('#quotaMeta').textContent = '尚未取得即時額度，請確認已登入 Codex 並按「重新整理」。';
+    $('#q5Pct').textContent = '—'; $('#q5Bar').style.width = '0%'; $('#q5Reset').textContent = '';
+    $('#q7Pct').textContent = '—'; $('#q7Bar').style.width = '0%'; $('#q7Reset').textContent = '';
+    $('#qCredit').textContent = '—';
+    return;
+  }
+  const upd = q.updated_at ? new Date(q.updated_at * 1000).toLocaleTimeString('zh-TW') : '剛剛';
+  const plan = q.plan ? q.plan.toUpperCase() : 'Codex';
+  const tag = q.source === 'live' ? '即時' : '快取';
+  $('#quotaMeta').textContent = `方案：${plan}｜來源：${tag}｜更新時間：${upd}`;
+  const setWin = (pctEl, barEl, resEl, left, reset) => {
+    const v = left ?? 0;
+    pctEl.textContent = left != null ? `剩餘 ${v}%` : '—';
+    barEl.style.width = `${v}%`;
+    barEl.style.background = v <= 5 ? 'var(--mute)' : v <= 20 ? 'var(--warn)' : 'var(--accent)';
+    resEl.textContent = fmtResetDetail(reset);
+  };
+  setWin($('#q5Pct'), $('#q5Bar'), $('#q5Reset'), q.five_hr_left, q.five_hr_reset);
+  setWin($('#q7Pct'), $('#q7Bar'), $('#q7Reset'), q.week_left, q.week_reset);
+  $('#qCredit').textContent = q.has_credits ? `可用（餘額 ${q.credits_balance || '有'}）` : '目前無額外點數';
 }
 async function refreshQuota() {
+  const btn = $('#quotaRefresh');
+  if (btn) { btn.disabled = true; btn.textContent = '更新中…'; }
   try { renderQuota(await invoke('get_codex_quota')); } catch {}
+  finally { if (btn) { btn.disabled = false; btn.textContent = '重新整理'; } }
 }
 listen('quota', e => renderQuota(e.payload));
-$('#codexQuota').onclick = refreshQuota;
+$('#codexQuota').onclick = () => {
+  $('#quotaModal').classList.remove('hidden');
+  renderQuotaModal();
+  refreshQuota();
+};
+$('#quotaRefresh').onclick = refreshQuota;
+$('#quotaClose').onclick = () => $('#quotaModal').classList.add('hidden');
+$('#quotaModal').onclick = ev => { if (ev.target.id === 'quotaModal') $('#quotaModal').classList.add('hidden'); };
+$('#quotaOpenWeb').onclick = () => invoke('open_url', { url: 'https://chatgpt.com/codex/settings/usage' });
 
 /* ---------- 麥克風錄音（16kHz 單聲道 WAV → 本地 Whisper 免費轉文字填入輸入框） ---------- */
 const MIC_SVG = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>`;

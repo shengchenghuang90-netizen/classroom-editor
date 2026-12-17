@@ -48,7 +48,7 @@
   <header>
     <div class="brand"><img src="icon.png" alt=""><span>課堂剪輯</span></div>
     <div class="hdr-right">
-      <span id="codexQuota" class="quota" title="點擊重新整理 Codex 剩餘額度">Codex 額度：讀取中…</span>
+      <button id="codexQuota" class="quota" title="點擊查看 Codex 詳細額度與重置時間">Codex 額度：讀取中…</button>
       <label>AI 模型 <select id="aiModel"></select></label>
       <button id="openKb" class="ghost" title="管理校稿規則、專有名詞／公式知識庫或匯入講義 PDF">知識庫</button>
       <button id="checkUpdate" class="ghost" title="從 GitHub 檢查並安裝最新版本">檢查更新</button>
@@ -140,6 +140,35 @@
     <div class="actions" style="margin-top:14px">
       <button id="kbClose">關閉</button>
       <button id="kbSave" class="primary">儲存知識庫</button>
+    </div>
+  </div>
+</div>
+
+<!-- Codex 額度詳情彈窗 -->
+<div id="quotaModal" class="modal hidden">
+  <div class="modal-card" style="width:440px">
+    <div class="modal-hdr">
+      <b>Codex 剩餘額度</b>
+      <button id="quotaRefresh" class="small">重新整理</button>
+    </div>
+    <div id="quotaMeta" class="muted" style="margin-bottom:12px">讀取中…</div>
+    <div class="q-item">
+      <div class="q-row"><span>5 小時額度</span><b id="q5Pct">—</b></div>
+      <div class="bar"><i id="q5Bar" style="width:0%"></i></div>
+      <div id="q5Reset" class="muted" style="font-size:12px;margin-top:4px"></div>
+    </div>
+    <div class="q-item">
+      <div class="q-row"><span>每週額度（7 天）</span><b id="q7Pct">—</b></div>
+      <div class="bar"><i id="q7Bar" style="width:0%"></i></div>
+      <div id="q7Reset" class="muted" style="font-size:12px;margin-top:4px"></div>
+    </div>
+    <div class="q-item" id="qCreditBox">
+      <div class="q-row"><span>額外點數／重置券</span><b id="qCredit">—</b></div>
+      <div class="muted" style="font-size:12px;margin-top:4px">若額度用完，可前往 Codex 官方用量頁使用重置券或儲值點數。</div>
+    </div>
+    <div class="actions" style="margin-top:16px">
+      <button id="quotaOpenWeb">前往 Codex 使用重置券</button>
+      <button id="quotaClose" class="primary">關閉</button>
     </div>
   </div>
 </div>

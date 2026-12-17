@@ -53,9 +53,12 @@ header{display:flex;justify-content:space-between;align-items:center;padding:10p
 .brand{display:flex;gap:10px;align-items:center;font-weight:600;font-size:17px}
 .brand img{width:28px;height:28px;border-radius:7px}
 .hdr-right{display:flex;gap:12px;align-items:center;color:var(--sub);font-size:14px}
-.quota{font-size:12px;padding:4px 10px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-weight:600;cursor:pointer;font-variant-numeric:tabular-nums;white-space:nowrap}
+.quota{font-size:12px;padding:4px 10px;border-radius:999px;border:none;background:var(--accent-soft);color:var(--accent);font-weight:600;cursor:pointer;font-variant-numeric:tabular-nums;white-space:nowrap}
+.quota:hover{filter:brightness(.96)}
 .quota.warn{background:var(--warn-soft);color:var(--warn)}
 .quota.low{background:var(--mute-soft);color:var(--mute)}
+.q-item{padding:10px 12px;border:1px solid var(--line);border-radius:10px;margin-bottom:10px;background:#faf9f7}
+.q-row{display:flex;justify-content:space-between;align-items:center;font-size:14px}
 .layout{flex:1;display:grid;grid-template-columns:260px 1fr 340px;gap:14px;padding:14px;min-height:0}
 aside,main,.lyrics-panel{min-height:0;display:flex;flex-direction:column;gap:12px}
 .drop{border:2px dashed #cfccc4;border-radius:14px;padding:22px 10px;text-align:center;cursor:pointer;background:var(--card);line-height:1.7}

@@ -90,6 +90,12 @@ pub struct CodexQuota {
     pub week_left: Option<u32>,
     pub five_hr_reset: Option<i64>,
     pub week_reset: Option<i64>,
+    #[serde(default)]
+    pub has_credits: bool,
+    #[serde(default)]
+    pub credits_balance: String,
+    #[serde(default)]
+    pub source: String,
     pub updated_at: i64,
 }
 
@@ -120,7 +126,68 @@ fn parse_rate_limits(rl: &serde_json::Value, ts: i64) -> Option<CodexQuota> {
         week_left: s_left,
         five_hr_reset: p_res,
         week_reset: s_res,
+        has_credits: rl["credits"]["has_credits"].as_bool().unwrap_or(false),
+        credits_balance: rl["credits"]["balance"].as_str().unwrap_or("").to_string(),
+        source: "cached".into(),
         updated_at: ts,
+    })
+}
+
+/// 即時向 ChatGPT Codex wham/usage 查詢最新剩餘額度與重置時間（失敗時退回本地快取）。
+pub fn fetch_codex_quota_live(app_base: &Path) -> CodexQuota {
+    if let Ok(q) = fetch_codex_wham_usage() {
+        save_codex_quota(app_base, &q);
+        return q;
+    }
+    read_codex_quota(app_base)
+}
+
+fn fetch_codex_wham_usage() -> Result<CodexQuota, String> {
+    let auth_path = crate::util::home().join(".codex").join("auth.json");
+    let auth_raw = fs::read(&auth_path).map_err(|_| "尚未登入 Codex".to_string())?;
+    let auth: serde_json::Value = serde_json::from_slice(&auth_raw).map_err(|_| "無法讀取 auth.json".to_string())?;
+    let token = auth["tokens"]["access_token"].as_str().filter(|s| !s.is_empty()).ok_or("尚未登入 Codex")?;
+    let account_id = auth["tokens"]["account_id"].as_str().filter(|s| !s.is_empty());
+
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(10)).build();
+    let mut req = agent
+        .get("https://chatgpt.com/backend-api/wham/usage")
+        .set("Authorization", &format!("Bearer {token}"))
+        .set("User-Agent", "codex-cli");
+    if let Some(acc) = account_id {
+        req = req.set("ChatGPT-Account-Id", acc);
+    }
+    let resp = req.call().map_err(|e| e.to_string())?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+    let rl = v.get("rate_limit").ok_or("缺少 rate_limit")?;
+    let now = now_unix();
+    let calc = |obj: &serde_json::Value| -> (Option<u32>, Option<i64>) {
+        let Some(used) = obj["used_percent"].as_f64() else { return (None, None) };
+        let reset = obj["reset_at"].as_i64().or_else(|| obj["resets_at"].as_i64());
+        let left = if reset.map(|r| now >= r).unwrap_or(false) {
+            100
+        } else {
+            ((100.0 - used).round() as i64).clamp(0, 100) as u32
+        };
+        (Some(left), reset)
+    };
+    let (p_left, p_res) = calc(&rl["primary_window"]);
+    let (s_left, s_res) = calc(&rl["secondary_window"]);
+    if p_left.is_none() && s_left.is_none() { return Err("無額度視窗".into()); }
+    let credits_bal = v["credits"]["balance"].as_str().map(String::from)
+        .or_else(|| v["credits"]["balance"].as_f64().map(|n| format!("{n:.2}")))
+        .unwrap_or_default();
+    Ok(CodexQuota {
+        ok: true,
+        plan: v["plan_type"].as_str().unwrap_or("").to_string(),
+        five_hr_left: p_left,
+        week_left: s_left,
+        five_hr_reset: p_res,
+        week_reset: s_res,
+        has_credits: v["credits"]["has_credits"].as_bool().unwrap_or(false),
+        credits_balance: credits_bal,
+        source: "live".into(),
+        updated_at: now,
     })
 }
 
@@ -916,7 +983,7 @@ note 用一句話描述內容與判斷依據（不要寫出學生姓名），並
         let body = fs::read_to_string(&out).unwrap_or_default();
         let _ = fs::remove_file(&schema);
         let _ = fs::remove_file(&out);
-        let _ = self.app.emit("quota", read_codex_quota(&self.tools.base));
+        let _ = self.app.emit("quota", fetch_codex_quota_live(&self.tools.base));
         if !st.success() || body.trim().is_empty() {
             let e = et.lock().unwrap().clone();
             let hint = if e.contains("login") || e.contains("401") || e.contains("auth") { "Codex 尚未登入，請到設定按「登入 Codex」。\n" } else { "" };

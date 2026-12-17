@@ -286,8 +286,19 @@ async fn import_pdf_kb(app: AppHandle, path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn get_codex_quota(st: State<AppState>) -> pipeline::CodexQuota {
-    pipeline::read_codex_quota(&st.tools.base)
+async fn get_codex_quota(app: AppHandle) -> pipeline::CodexQuota {
+    let base = app.state::<AppState>().tools.base.clone();
+    tauri::async_runtime::spawn_blocking(move || pipeline::fetch_codex_quota_live(&base))
+        .await.unwrap_or_default()
+}
+
+#[tauri::command]
+fn open_url(url: String) {
+    if !url.starts_with("https://") { return; }
+    #[cfg(windows)]
+    let _ = cmd("cmd").args(["/C", "start", "", &url]).spawn();
+    #[cfg(not(windows))]
+    let _ = cmd("open").arg(&url).spawn();
 }
 
 #[tauri::command]
@@ -570,7 +581,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_info, system_check, set_config, install, codex_status, codex_login, codex_models,
-            pick_folder, pick_videos, pick_pdf, get_kb, save_kb, import_pdf_kb, import_text_kb, get_codex_quota, transcribe_voice, chat_codex, check_update, install_update, finish_setup, reset_setup, list_jobs, get_job, start_jobs,
+            pick_folder, pick_videos, pick_pdf, get_kb, save_kb, import_pdf_kb, import_text_kb, get_codex_quota, open_url, transcribe_voice, chat_codex, check_update, install_update, finish_setup, reset_setup, list_jobs, get_job, start_jobs,
             apply_keeps, update_mutes, save_mutes, render_job, edit_line, reproofread_range, retranscribe_range, retry_job, open_folder, set_out_dir, open_out
         ])
         .run(tauri::generate_context!())
