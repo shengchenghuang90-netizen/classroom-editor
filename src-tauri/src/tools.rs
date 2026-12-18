@@ -73,8 +73,19 @@ impl Tools {
 
     fn mac_extra(name: &str) -> Vec<PathBuf> {
         let h = home();
-        vec![h.join(".local/bin").join(name), PathBuf::from("/opt/homebrew/bin").join(name),
-             PathBuf::from("/usr/local/bin").join(name)]
+        let mut v = vec![];
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                v.push(dir.join(name));
+                if let Some(res) = dir.parent().map(|p| p.join("Resources")) {
+                    v.push(res.join(name));
+                }
+            }
+        }
+        v.push(h.join(".local/bin").join(name));
+        v.push(PathBuf::from("/opt/homebrew/bin").join(name));
+        v.push(PathBuf::from("/usr/local/bin").join(name));
+        v
     }
 
     pub fn ffmpeg(&self) -> Option<PathBuf> { self.find("ffmpeg", &Self::mac_extra("ffmpeg")) }
@@ -268,7 +279,21 @@ impl Tools {
 
     fn install_whisper(&self, tmp: &Path, progress: &dyn Fn(f64, &str)) -> Result<(), String> {
         if !cfg!(windows) {
-            return Err("Mac 版的 whisper-cli 需要先由開發者安裝。".into());
+            if self.whisper().is_some() {
+                progress(100.0, "已就緒");
+                return Ok(());
+            }
+            let url = github_asset("shengchenghuang90-netizen/classroom-editor", "whisper-cli-macos.tar.gz", false)?;
+            let z = tmp.join("whisper-cli-macos.tar.gz");
+            download(&url, &z, progress)?;
+            progress(100.0, "解壓縮中…");
+            let dst = self.dir().join("whisper-cli");
+            let _ = fs::remove_dir_all(&dst);
+            fs::create_dir_all(&dst).map_err(|e| e.to_string())?;
+            untar(&z, &dst)?;
+            let bin = find_rec(&dst, "whisper-cli", 3).ok_or("壓縮檔裡找不到 whisper-cli")?;
+            set_exec(&bin);
+            return Ok(());
         }
         let url = github_asset("ggml-org/whisper.cpp", "whisper-blas-bin-x64.zip", true)?;
         let z = tmp.join("whisper.zip");

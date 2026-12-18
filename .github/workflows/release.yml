@@ -48,14 +48,32 @@ jobs:
           workspaces: src-tauri
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
+      - name: Build static whisper-cli (macOS + Metal)
+        run: |
+          brew install cmake
+          git clone --depth 1 https://github.com/ggml-org/whisper.cpp /tmp/whisper.cpp
+          cmake -S /tmp/whisper.cpp -B /tmp/whisper.cpp/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_EXAMPLES=ON
+          cmake --build /tmp/whisper.cpp/build --target whisper-cli -j
+          ls -lh /tmp/whisper.cpp/build/bin/whisper-cli
+          otool -L /tmp/whisper.cpp/build/bin/whisper-cli
       - name: Build macOS app
         run: cargo tauri build --bundles app
-      - name: Package & Upload macOS asset
+      - name: Bundle whisper-cli & Upload macOS assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ github.ref_name }}"
           [[ "$TAG" == v* ]] || TAG="v0.1.0"
+          cp /tmp/whisper.cpp/build/bin/whisper-cli "src-tauri/target/release/bundle/macos/課堂剪輯.app/Contents/MacOS/whisper-cli"
+          chmod +x "src-tauri/target/release/bundle/macos/課堂剪輯.app/Contents/MacOS/whisper-cli"
+          codesign --force --deep --sign - "src-tauri/target/release/bundle/macos/課堂剪輯.app"
+          tar -czf whisper-cli-macos.tar.gz -C /tmp/whisper.cpp/build/bin whisper-cli
           ditto -c -k --sequesterRsrc --keepParent "src-tauri/target/release/bundle/macos/課堂剪輯.app" "classroom-editor-macos.zip"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "課堂剪輯 $TAG" --notes "自動建置版本 $TAG"
-          gh release upload "$TAG" "classroom-editor-macos.zip" --clobber
+          gh release upload "$TAG" "classroom-editor-macos.zip" "whisper-cli-macos.tar.gz" --clobber
