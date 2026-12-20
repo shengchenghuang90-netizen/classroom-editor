@@ -6,9 +6,12 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const D_ORIG: &str = "原始影片";
 pub const D_RAW: &str = "原始轉錄";
@@ -315,7 +318,9 @@ impl Job {
         }
         if let Some(src) = src {
             let dst = self.dir.join(D_ORIG).join(src.file_name().unwrap());
-            if src != dst && !dst.exists() {
+            let same_size = dst.exists()
+                && fs::metadata(&src).map(|m| m.len()).ok() == fs::metadata(&dst).map(|m| m.len()).ok();
+            if src != dst && !same_size {
                 self.ev("準備", 0.0, "複製原始影片…");
                 fs::copy(&src, &dst).map_err(|e| format!("複製影片失敗：{e}"))?;
                 let (a, b) = (fs::metadata(&src).map(|m| m.len()).unwrap_or(0), fs::metadata(&dst).map(|m| m.len()).unwrap_or(1));
@@ -338,8 +343,11 @@ impl Job {
         let out = run_out(cmd(self.tools.ffprobe_or_err()?).args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(orig))?;
         let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
         let dur = v["format"]["duration"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-        let vs = v["streams"].as_array().and_then(|a| a.iter().find(|s| s["codec_type"] == "video").cloned())
-            .ok_or("影片沒有畫面軌")?;
+        let vs = v["streams"].as_array().and_then(|a| {
+            a.iter().find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64() != Some(1))
+                .or_else(|| a.iter().find(|s| s["codec_type"] == "video"))
+                .cloned()
+        }).ok_or("影片沒有畫面軌")?;
         if !v["streams"].as_array().unwrap().iter().any(|s| s["codec_type"] == "audio") {
             return Err("影片沒有聲音軌".into());
         }
@@ -739,22 +747,40 @@ impl Job {
         let rel = format!("{}/{}/審稿用逐字稿.txt", self.id, D_RAW);
         let mut txt = String::from("# 每行：編號 起秒-迄秒 平均音量 內容。老師戴麥克風，音量明顯較小的多半是學生或遠處人聲。\
 標【對話】的是語音辨識判斷有多人輪流說話。標【未辨識】的是有聲音但沒轉出文字的時段（可能是學生小聲說話）。\n");
+        let mut dbs: Vec<f32> = lines.iter().map(|l| l.db).filter(|d| d.is_finite()).collect();
+        dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_db = dbs.get(dbs.len() / 2).copied().unwrap_or(-20.0);
+        let gap_db = (median_db - 18.0).clamp(-45.0, -28.0);
         let mut prev_e = 0.0;
         for l in &lines {
-            if let Some(g) = voiced_gap(&loud, prev_e, l.s) { txt += &g; }
+            if let Some(g) = voiced_gap(&loud, prev_e, l.s, gap_db) { txt += &g; }
             txt += &format!("L{:04} {:.1}-{:.1} {:.0}dB {}{}\n", l.i, l.s, l.e, l.db, if l.dlg { "【對話】" } else { "" }, l.t);
             prev_e = l.e;
         }
-        if let Some(g) = voiced_gap(&loud, prev_e, p.dur) { txt += &g; }
+        if let Some(g) = voiced_gap(&loud, prev_e, p.dur, gap_db) { txt += &g; }
         fs::write(self.work_dir.join(&rel), txt).map_err(|e| e.to_string())?;
 
         if !self.dir.join(D_RAW).join(F_FIXES).exists() {
             self.proofread(p, &lines, &rel)?;
         }
         if want_mutes {
-            self.find_mutes(p, &rel)?;
+            self.find_mutes(p)?;
         }
+        let _ = self.app.emit("quota", fetch_codex_quota_live(&self.tools.base));
         Ok(())
+    }
+
+    /// 獨立重跑 AI 消音審稿（供老師更新 App 或補充規則後一鍵重抓消音）。
+    pub fn remute(&self) -> Result<String, String> {
+        let orig = self.orig().ok_or("找不到原始影片")?;
+        let p = self.probe(&orig)?;
+        if self.raw_lines().is_empty() {
+            return Err("尚未有轉錄逐字稿，請先完成轉錄。".into());
+        }
+        self.find_mutes(&p)?;
+        let _ = self.app.emit("quota", fetch_codex_quota_live(&self.tools.base));
+        let n = self.mutes().len();
+        Ok(format!("已重新完成 AI 消音審稿（共找出 {n} 處候選消音，請複核後再輸出影片）。"))
     }
 
     /// 均勻抽樣板書截圖（最多 10 張，裁出板書區縮至 960px 寬），供階段 1 建詞庫對照板書。
@@ -821,57 +847,81 @@ impl Job {
             if mishears.is_empty() { "（依前後文判斷）".into() } else { mishears.join("；") }
         );
 
-        // 階段 2：每 150 行一段，附前後 5 行唯讀上下文逐段細校
+        // 階段 2：每 150 行一段，直接內嵌文字免去 Codex 開檔往返，並以最多 3 路並行加速細校
         const CHUNK: usize = 150;
         const CTX: usize = 5;
+        const CONCURRENCY: usize = 3;
         let total_chunks = (lines.len() + CHUNK - 1) / CHUNK;
-        let mut all_fixes: Vec<serde_json::Value> = vec![];
-        let mut seen = std::collections::HashSet::new();
+        let chunk_results: Mutex<Vec<Result<Vec<serde_json::Value>, String>>> = Mutex::new(Vec::with_capacity(total_chunks));
+        let done_cnt = AtomicUsize::new(0);
+        let next_idx = AtomicUsize::new(0);
 
-        for ci in 0..total_chunks {
-            let start = ci * CHUNK;
-            let end = (start + CHUNK).min(lines.len());
-            let ctx_start = start.saturating_sub(CTX);
-            let ctx_end = (end + CTX).min(lines.len());
+        self.ev("AI 校稿", 0.0, &format!("AI 並行細校中（0/{total_chunks} 段）…"));
+        std::thread::scope(|sc| {
+            let workers = CONCURRENCY.min(total_chunks).max(1);
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    loop {
+                        let ci = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if ci >= total_chunks { break; }
+                        let start = ci * CHUNK;
+                        let end = (start + CHUNK).min(lines.len());
+                        let ctx_start = start.saturating_sub(CTX);
+                        let ctx_end = (end + CTX).min(lines.len());
 
-            let chunk_rel = format!("{}/{}/_chunk_{}.txt", self.id, D_RAW, ci + 1);
-            let chunk_path = self.work_dir.join(&chunk_rel);
-            let mut ctxt = String::new();
-            if ctx_start < start {
-                ctxt += "# [前文參考，不要修改]\n";
-                for l in &lines[ctx_start..start] { ctxt += &format!("(參考) L{:04} {}\n", l.i, l.t); }
-            }
-            ctxt += "# [本段待校對，僅輸出有修改或需刪除的行]\n";
-            for l in &lines[start..end] { ctxt += &format!("L{:04} {}\n", l.i, l.t); }
-            if end < ctx_end {
-                ctxt += "# [後文參考，不要修改]\n";
-                for l in &lines[end..ctx_end] { ctxt += &format!("(參考) L{:04} {}\n", l.i, l.t); }
-            }
-            fs::write(&chunk_path, ctxt).map_err(|e| e.to_string())?;
+                        let mut ctxt = String::new();
+                        if ctx_start < start {
+                            ctxt += "# [前文參考，不要修改]\n";
+                            for l in &lines[ctx_start..start] { ctxt += &format!("(參考) L{:04} {}\n", l.i, l.t); }
+                        }
+                        ctxt += "# [本段待校對，僅輸出有修改或需刪除的行]\n";
+                        for l in &lines[start..end] { ctxt += &format!("L{:04} {}\n", l.i, l.t); }
+                        if end < ctx_end {
+                            ctxt += "# [後文參考，不要修改]\n";
+                            for l in &lines[end..ctx_end] { ctxt += &format!("(參考) L{:04} {}\n", l.i, l.t); }
+                        }
 
-            let stage = format!("AI 校稿（第 {}/{total_chunks} 段）", ci + 1);
-            self.ev("AI 校稿", (ci as f64 / total_chunks as f64) * 100.0, &format!("{stage}…"));
-            let p2 = format!(
-"你在 App 裡只負責「逐句校正語音辨識錯字」。略過 AGENTS.md 其他部分，不要與老師對話，不要修改任何檔案。\n\
-請只讀分段逐字稿 `{chunk_rel}`，只校對 `[本段待校對]` 區間（行號 L{:04}–L{:04}），參考行僅供理解前後文。\n\n\
+                        let stage = format!("AI 校稿（第 {}/{total_chunks} 段）", ci + 1);
+                        let p2 = format!(
+"你在 App 裡只負責「逐句校正語音辨識錯字」。不要執行任何命令或讀寫檔案，直接根據下方提供的分段逐字稿回覆 JSON。\n\
+只校對 `[本段待校對]` 區間（行號 L{:04}–L{:04}），參考行僅供理解前後文。\n\n\
 {ctx_block}\n\n\
 【校稿原則】\n\
 1. 只修復語音辨識錯誤：同音/近音錯字、專有名詞、符號與化學式/公式、數字與單位、英文字母/選項、題號。\n\
 2. 保留老師原本的口語、語氣詞與說話節奏，不要潤飾文句、不要替老師改寫或補充解釋。\n\
 3. 若一個專有名詞被 Whisper 跨行切錯，或明顯漏掉/多辨識出單字，可依前後文自然微調；聽不出來保持原樣。\n\
 4. 若某行明顯是 Whisper 幻覺（例如純雜訊誤轉的亂碼、無意義外語片語、異常鬼打牆），將 delete 設為 true（text 留空）。\n\
-5. 統一使用繁體中文（台灣用語）與全形中文標點；英文/符號/化學式用半形。\n\
-6. fixes 只列有修改或要刪除的行；line 填行號數字（L0123 填 123），未刪除時 delete 設 false。\n\
+5. 統一使用繁體中文（台灣用語）與全形中文標點；英文/符號/化學式/比例（如 1:2）用半形。\n\
+6. fixes 只列有修改或要刪除的行；line 填行號數字（L0123 填 123），未刪除時 delete 設 false。\n\n\
+【分段逐字稿】\n{ctxt}\n\
 最後只回覆符合 schema 的 JSON。", lines[start].i, lines[end - 1].i);
-            let res = self.run_codex(&p2, FIXES_SCHEMA, &stage, 100.0);
-            let _ = fs::remove_file(&chunk_path);
-            let body = res?;
-            let v = extract_json(&body)?;
 
-            // 放寬過濾：允許刪除幻覺行、允許合理的長度變化（例如短中文字修正為較長英文術語/化學式），只防整段改寫
-            for f in v["fixes"].as_array().cloned().unwrap_or_default() {
+                        let res = self.run_codex(&p2, FIXES_SCHEMA, &stage, 90.0)
+                            .and_then(|body| extract_json(&body))
+                            .map(|v| {
+                                let mut out = vec![];
+                                for f in v["fixes"].as_array().cloned().unwrap_or_default() {
+                                    let Some(i) = f["line"].as_u64().map(|n| n as usize) else { continue };
+                                    if i < start || i >= end { continue; }
+                                    out.push(f);
+                                }
+                                out
+                            });
+                        let finished = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.ev("AI 校稿", (finished as f64 / total_chunks as f64) * 100.0,
+                            &format!("AI 並行細校中（{finished}/{total_chunks} 段完成）…"));
+                        chunk_results.lock().unwrap().push(res);
+                    }
+                });
+            }
+        });
+
+        let mut all_fixes: Vec<serde_json::Value> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for res in chunk_results.into_inner().unwrap() {
+            for f in res? {
                 let Some(i) = f["line"].as_u64().map(|n| n as usize) else { continue };
-                if i < start || i >= end || !seen.insert(i) { continue; }
+                if !seen.insert(i) { continue; }
                 let Some(l) = lines.get(i) else { continue };
                 let del = f["delete"].as_bool().unwrap_or(false);
                 let t = f["text"].as_str().unwrap_or("").trim();
@@ -886,6 +936,7 @@ impl Job {
                 }
             }
         }
+        all_fixes.sort_by_key(|f| f["line"].as_u64().unwrap_or(0));
         fs::write(
             self.dir.join(D_RAW).join(F_FIXES),
             serde_json::to_string_pretty(&serde_json::json!({
@@ -896,31 +947,153 @@ impl Job {
         ).map_err(|e| e.to_string())
     }
 
-    /// 消音審稿：獨立執行，專心依 AGENTS.md 消音規則找出要消音的時間範圍。
-    fn find_mutes(&self, p: &Probe, rel: &str) -> Result<(), String> {
-        let prompt = format!(
-"你在 App 裡只負責「消音審稿」這一步。略過 AGENTS.md 裡第一次使用、安裝、轉錄、剪片與交付的部分，也不要和老師對話。\n\
-請只讀 AGENTS.md 的「消音規則」與逐字稿檔案 `{rel}`，不要執行其他指令、不要修改任何檔案。\n\n\
-【消音】依 AGENTS.md「消音規則」找出所有要消音的時間範圍（單位：秒，可到 0.1 秒；同一行內只需消一部分時，按字數比例估算時間）。\
-reasons 從這些詞挑：一對一對話、學生發言、姓名、個資、無關課程、比較成績、比較班級、講義來源、考試內幕、閒聊、多人交談、背景人聲。\
-note 用一句話描述內容與判斷依據（不要寫出學生姓名），並說明前後保留了什麼。不確定的 uncertain 設 true。影片總長 {:.1} 秒。\n\n\
-最後只回覆符合 schema 的 JSON。", p.dur);
-        self.ev("AI 審稿", 0.0, "AI 正在找出要消音的地方…");
-        let body = self.run_codex(&prompt, MUTES_SCHEMA, "AI 審稿（消音）", 240.0)?;
-        let v = extract_json(&body)?;
-        let mut m: Vec<Mute> = vec![];
-        for x in v["mutes"].as_array().cloned().unwrap_or_default() {
-            let s = x["start"].as_f64().unwrap_or(0.0).clamp(0.0, p.dur);
-            let e = x["end"].as_f64().unwrap_or(0.0).clamp(0.0, p.dur);
-            if e - s < 0.2 { continue; }
-            m.push(Mute { no: 0, start: s, end: e,
-                reasons: x["reasons"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default(),
-                note: x["note"].as_str().unwrap_or("").to_string(),
-                uncertain: x["uncertain"].as_bool().unwrap_or(false), keep: false });
+    /// 消音審稿：獨立執行，使用已校稿逐字稿＋音量/對話/未辨識標記，分段掃描並內嵌完整消音規則（不依賴外部 AGENTS.md）。
+    fn find_mutes(&self, p: &Probe) -> Result<(), String> {
+        let lines = self.lines();
+        if lines.is_empty() {
+            return self.save_mutes(&[]);
         }
-        m.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
-        for (i, x) in m.iter_mut().enumerate() { x.no = i as u32 + 1; }
-        self.save_mutes(&m)
+        let loud = self.loud();
+        let kb_block = kb_prompt_block(&self.work_dir);
+
+        // 計算老師基準音量（取所有句子 dB 的中位數），協助 AI 辨識明顯偏小聲的學生發言
+        let mut dbs: Vec<f32> = lines.iter().map(|l| l.db).filter(|d| d.is_finite()).collect();
+        dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_db = dbs.get(dbs.len() / 2).copied().unwrap_or(-20.0);
+
+        let gap_db = (median_db - 18.0).clamp(-45.0, -28.0);
+        const CHUNK: usize = 200;
+        const CTX: usize = 10;
+        const CONCURRENCY: usize = 3;
+        let total_chunks = (lines.len() + CHUNK - 1) / CHUNK;
+        let chunk_results: Mutex<Vec<Result<Vec<Mute>, String>>> = Mutex::new(Vec::with_capacity(total_chunks));
+        let done_cnt = AtomicUsize::new(0);
+        let next_idx = AtomicUsize::new(0);
+
+        self.ev("AI 審稿", 0.0, &format!("AI 並行消音審稿中（0/{total_chunks} 段）…"));
+        std::thread::scope(|sc| {
+            let workers = CONCURRENCY.min(total_chunks).max(1);
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    loop {
+                        let ci = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if ci >= total_chunks { break; }
+                        let start = ci * CHUNK;
+                        let end = (start + CHUNK).min(lines.len());
+                        let ctx_start = start.saturating_sub(CTX);
+                        let ctx_end = (end + CTX).min(lines.len());
+
+                        let mut ctxt = format!(
+                            "# 每行：編號 起秒-迄秒 平均音量 內容（老師基準音量約 {:.0}dB，低於 {:.0}dB 多半為學生或遠處人聲）。\n\
+# 標【對話】＝多人輪流說話；標【未辨識】＝有聲音但沒轉出文字（常為學生小聲說話）。\n",
+                            median_db, median_db - 8.0
+                        );
+                        if ctx_start < start {
+                            ctxt += "# [前文參考，不要輸出這區的消音]\n";
+                            for l in &lines[ctx_start..start] {
+                                ctxt += &format!("(參考) L{:04} {:.1}-{:.1} {:.0}dB {}{}\n", l.i, l.s, l.e, l.db, if l.dlg { "【對話】" } else { "" }, l.t);
+                            }
+                        }
+                        ctxt += "# [本段待審，請逐行檢查並找出所有應消音區段]\n";
+                        let mut prev_e = if start > 0 { lines[start - 1].e } else { 0.0 };
+                        for l in &lines[start..end] {
+                            if let Some(g) = voiced_gap(&loud, prev_e, l.s, gap_db) { ctxt += &g; }
+                            ctxt += &format!("L{:04} {:.1}-{:.1} {:.0}dB {}{}\n", l.i, l.s, l.e, l.db, if l.dlg { "【對話】" } else { "" }, l.t);
+                            prev_e = l.e;
+                        }
+                        if end == lines.len() {
+                            if let Some(g) = voiced_gap(&loud, prev_e, p.dur, gap_db) { ctxt += &g; }
+                        }
+                        if end < ctx_end {
+                            ctxt += "# [後文參考，不要輸出這區的消音]\n";
+                            for l in &lines[end..ctx_end] {
+                                ctxt += &format!("(參考) L{:04} {:.1}-{:.1} {:.0}dB {}{}\n", l.i, l.s, l.e, l.db, if l.dlg { "【對話】" } else { "" }, l.t);
+                            }
+                        }
+
+                        let win_s = if start == 0 { 0.0 } else { lines[start - 1].e };
+                        let win_e = if end == lines.len() { p.dur } else { lines[end - 1].e };
+                        let stage = format!("AI 審稿（消音 第 {}/{total_chunks} 段）", ci + 1);
+                        let prompt = format!(
+"你在 App 裡只負責「消音審稿」。不要執行任何命令或讀寫檔案，直接根據下方分段逐字稿回覆 JSON。\n\
+請完整逐行檢查 `[本段待審]` 區間（約 {:.1}–{:.1} 秒，影片總長 {:.1} 秒），參考區間僅供理解前後文。\n\n\
+{kb_block}\
+【消音規則（務必嚴格遵守）】\n\
+1. 必須消音：\n\
+   - 一對一對話：老師點名後對特定學生說的話，以及該學生的回答／提問。\n\
+   - 學生發言與背景人聲：音量明顯低於老師基準（約 {:.0}dB）、標【對話】或【未辨識】的學生說話段。\n\
+   - 可辨識的學生姓名、綽號、座號、學號、電話等個人資料（含老師口誤唸出人名）。\n\
+   - 與課程無關的內容：比較成績或與其他班級比較、講義版權／出版社／廠商相關言論、考試出題內幕或洩題玩笑、上課前後或中途閒聊（談錄影、剪輯、雜事、管秩序點名罵人等）。\n\
+2. 保留：\n\
+   - 老師面向全班的講解、向全班提問、作業與考試範圍交代、講義頁碼與使用說明。\n\
+   - 同一段先問全班、接著轉為一對一時，按句子或字數比例精準切分，保留全班提問、只消一對一部分。\n\
+3. 寧可多標、不可漏抓：\n\
+   - 凡是不確定是否為一對一對話、人名或閒聊，一律先列入並設 `uncertain: true`，讓老師透過原聲對照片一鍵保留；絕不要因為不確定就略過。\n\n\
+【輸出格式】\n\
+- start / end 單位為秒（可到 0.1 秒）；同一行只需消一部分時按字數比例估算。\n\
+- reasons 從以下詞彙挑選：一對一對話、學生發言、姓名、個資、無關課程、比較成績、比較班級、講義來源、考試內幕、閒聊、多人交談、背景人聲。\n\
+- note 用一句話說明內容與判斷依據（禁止寫出學生真實姓名，改以「某生／剪輯者」等描述），並簡述前後保留了什麼。\n\n\
+【分段逐字稿】\n{ctxt}\n\
+最後只回覆符合 schema 的 JSON。",
+                            win_s, win_e, p.dur, median_db - 8.0
+                        );
+
+                        let res = self.run_codex(&prompt, MUTES_SCHEMA, &stage, 90.0)
+                            .and_then(|body| extract_json(&body))
+                            .map(|v| {
+                                let mut out = vec![];
+                                for x in v["mutes"].as_array().cloned().unwrap_or_default() {
+                                    let s = x["start"].as_f64().unwrap_or(0.0).clamp(0.0, p.dur);
+                                    let e = x["end"].as_f64().unwrap_or(0.0).clamp(0.0, p.dur);
+                                    if e - s < 0.2 { continue; }
+                                    out.push(Mute {
+                                        no: 0,
+                                        start: s,
+                                        end: e,
+                                        reasons: x["reasons"].as_array().map(|a| a.iter().filter_map(|r| r.as_str().map(String::from)).collect()).unwrap_or_default(),
+                                        note: x["note"].as_str().unwrap_or("").to_string(),
+                                        uncertain: x["uncertain"].as_bool().unwrap_or(false),
+                                        keep: false,
+                                    });
+                                }
+                                out
+                            });
+                        let finished = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.ev("AI 審稿", (finished as f64 / total_chunks as f64) * 100.0,
+                            &format!("AI 並行消音審稿中（{finished}/{total_chunks} 段完成）…"));
+                        chunk_results.lock().unwrap().push(res);
+                    }
+                });
+            }
+        });
+
+        let mut collected: Vec<Mute> = vec![];
+        for res in chunk_results.into_inner().unwrap() {
+            collected.extend(res?);
+        }
+
+        // 依時間排序並合併重疊或極近（<=0.3 秒）的跨段重複區間
+        collected.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
+        let mut merged: Vec<Mute> = vec![];
+        for m in collected {
+            if let Some(last) = merged.last_mut() {
+                if m.start <= last.end + 0.3 {
+                    last.end = last.end.max(m.end);
+                    for r in m.reasons {
+                        if !last.reasons.contains(&r) { last.reasons.push(r); }
+                    }
+                    if !m.note.is_empty() && !last.note.contains(&m.note) {
+                        if !last.note.is_empty() { last.note.push_str("；"); }
+                        last.note.push_str(&m.note);
+                    }
+                    last.uncertain = last.uncertain && m.uncertain;
+                    continue;
+                }
+            }
+            merged.push(m);
+        }
+        for (i, x) in merged.iter_mut().enumerate() { x.no = i as u32 + 1; }
+        self.save_mutes(&merged)
     }
 
     /// 用 Codex（唯讀）跑一次，回傳符合 schema 的 JSON 文字。
@@ -933,8 +1106,9 @@ note 用一句話描述內容與判斷依據（不要寫出學生姓名），並
         let codex = self.tools.codex().ok_or("找不到 Codex")?;
         let tmp = self.dir.join(D_RAW);
         fs::create_dir_all(&tmp).ok();
-        let schema = tmp.join("_schema.json");
-        let out = tmp.join("_codex_out.json");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let schema = tmp.join(format!("_schema_{seq}.json"));
+        let out = tmp.join(format!("_codex_out_{seq}.json"));
         let _ = fs::remove_file(&out);
         fs::write(&schema, schema_json).map_err(|e| e.to_string())?;
         let mut c = cmd(&codex);
@@ -983,7 +1157,6 @@ note 用一句話描述內容與判斷依據（不要寫出學生姓名），並
         let body = fs::read_to_string(&out).unwrap_or_default();
         let _ = fs::remove_file(&schema);
         let _ = fs::remove_file(&out);
-        let _ = self.app.emit("quota", fetch_codex_quota_live(&self.tools.base));
         if !st.success() || body.trim().is_empty() {
             let e = et.lock().unwrap().clone();
             let hint = if e.contains("login") || e.contains("401") || e.contains("auth") { "Codex 尚未登入，請到設定按「登入 Codex」。\n" } else { "" };
@@ -1006,19 +1179,39 @@ note 用一句話描述內容與判斷依據（不要寫出學生姓名），並
         fs::write(full.join(format!("{}－消音逐字稿.txt", self.id)), transcript_txt(&lines, &ranges)).map_err(|e| e.to_string())?;
         fs::write(full.join("_sub.ass"), subs::ass_preview(&ev)).map_err(|e| e.to_string())?;
 
-        // 兩支完整版：一次解碼、兩個輸出
+        // 兩支完整版：濾鏡改寫入腳本檔（避免 Windows 超長指令列限制）；macOS 自動啟用硬體編碼加速（失敗退回 libx264）
         let expr = if ranges.is_empty() { "0".to_string() } else {
             ranges.iter().map(|(s, e)| format!("between(t,{s:.3},{e:.3})")).collect::<Vec<_>>().join("+") };
         let crop = if (p.w as f64 / p.h as f64 - 4.0 / 3.0).abs() < 0.02 { "crop=iw:trunc(ih*3/8)*2:0:trunc(ih/8)," } else { "" };
         let fc = format!("[0:v]{crop}scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1,split=2[va][vb];\
 [vb]subtitles=_sub.ass[vs];[0:a]volume=volume=0:enable='{expr}',asplit=2[aa][ab]");
-        let enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-                   "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
-        let mut c = cmd(self.ffmpeg()?);
-        c.current_dir(&full).args(["-y", "-v", "error", "-nostats", "-progress", "pipe:1", "-i"]).arg(orig)
-            .args(["-filter_complex", &fc, "-map", "[va]", "-map", "[aa]"]).args(enc).arg("_tmp1.mp4")
-            .args(["-map", "[vs]", "-map", "[ab]"]).args(enc).arg("_tmp2.mp4");
-        self.ffmpeg_progress(c, p.dur, "輸出", "輸出完整版影片", 0.0, 80.0)?;
+        let fc_path = full.join("_fc.txt");
+        fs::write(&fc_path, &fc).map_err(|e| e.to_string())?;
+
+        let sw_enc: &[&str] = &["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
+        let hw_enc: Option<&[&str]> = if cfg!(target_os = "macos") {
+            Some(&["-c:v", "h264_videotoolbox", "-b:v", "4500k", "-allow_sw", "1", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"])
+        } else {
+            None
+        };
+
+        let run_enc = |enc: &[&str]| -> Result<(), String> {
+            let mut c = cmd(self.ffmpeg()?);
+            c.current_dir(&full).args(["-y", "-v", "error", "-nostats", "-progress", "pipe:1", "-i"]).arg(orig)
+                .args(["-filter_complex_script", "_fc.txt", "-map", "[va]", "-map", "[aa]"]).args(enc).arg("_tmp1.mp4")
+                .args(["-map", "[vs]", "-map", "[ab]"]).args(enc).arg("_tmp2.mp4");
+            self.ffmpeg_progress(c, p.dur, "輸出", "輸出完整版影片", 0.0, 80.0)
+        };
+        if let Some(hw) = hw_enc {
+            if run_enc(hw).is_err() {
+                run_enc(sw_enc)?;
+            }
+        } else {
+            run_enc(sw_enc)?;
+        }
+        let _ = fs::remove_file(&fc_path);
         replace(&full.join("_tmp1.mp4"), &full.join(F_MUTED))?;
         replace(&full.join("_tmp2.mp4"), &full.join(F_PREVIEW))?;
         let _ = fs::remove_file(full.join("_sub.ass"));
@@ -1109,9 +1302,10 @@ Style: Muted,{f},{fs_},&H006060FF,&H006060FF,&HA0000000,&HA0000000,1,0,0,0,100,1
             for l in lines.iter().filter(|l| l.s < e && l.e > s) {
                 let muted = inside.iter().any(|m| l.s < m.end && l.e > m.start);
                 let (ls, le) = ((l.s.max(s) - s), (l.e.min(e) - s));
-                for (k, part) in subs::split18(&l.t).iter().enumerate() {
-                    let parts = subs::split18(&l.t).len() as f64;
-                    let d = (le - ls) / parts;
+                let parts_vec = subs::split18(&l.t);
+                if parts_vec.is_empty() { continue; }
+                let d = (le - ls) / parts_vec.len() as f64;
+                for (k, part) in parts_vec.iter().enumerate() {
                     let t0 = ls + d * k as f64;
                     let txt = if muted { format!("【原本消音】{part}") } else { part.clone() };
                     a += &format!("Dialogue: 0,{},{},{},,0,0,0,,{}\n", ass_time(t0), ass_time(t0 + d),
@@ -1272,6 +1466,7 @@ Style: Muted,{f},{fs_},&H006060FF,&H006060FF,&HA0000000,&HA0000000,1,0,0,0,100,1
         }
 
         let reply = v["reply"].as_str().unwrap_or("已依指示更新完成。").trim().to_string();
+        let _ = self.app.emit("quota", fetch_codex_quota_live(&self.tools.base));
         Ok(reply)
     }
 
@@ -1279,7 +1474,8 @@ Style: Muted,{f},{fs_},&H006060FF,&H006060FF,&HA0000000,&HA0000000,1,0,0,0,100,1
     pub fn import_pdf_kb(tools: &Tools, work_dir: &Path, ai_model: &str, pdf_path: &Path) -> Result<String, String> {
         let codex = tools.codex().ok_or("找不到 Codex，請先確認已安裝")?;
         let fname = pdf_path.file_name().and_then(|s| s.to_str()).unwrap_or("講義.pdf").to_string();
-        let tmp_dir = work_dir.join("_kb_import_tmp");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_dir = work_dir.join(format!("_kb_import_tmp_{seq}"));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
         let txt_path = tmp_dir.join("pdf_text.txt");
@@ -1347,7 +1543,7 @@ if all.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression).c
 2. glossary：這份講義中所有重要的專有名詞、化學式／數學式／物理公式、英文符號、單位、人名、題號慣例（最多 120 項）。\n\
 3. mishears：預測語音轉文字時最容易同音誤辨的詞對照，格式如「誤辨 -> 正確」（最多 40 項）。\n\
 最後只回覆符合 schema 的 JSON。",
-            if has_txt { "請讀取 `_kb_import_tmp/pdf_text.txt` 的講義文字內容。" } else { "" },
+            if has_txt { format!("請讀取 `_kb_import_tmp_{seq}/pdf_text.txt` 的講義文字內容。") } else { String::new() },
             if !imgs.is_empty() { "請一併閱讀附上的講義頁面截圖。" } else { "" }
         );
         let mut c = cmd(&codex);
@@ -1482,11 +1678,11 @@ if all.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression).c
 }
 
 /// 兩行之間若有 1.5 秒以上「有聲音但沒轉出文字」，回傳一行【未辨識】提示給 AI。
-fn voiced_gap(loud: &[f32], s: f64, e: f64) -> Option<String> {
+fn voiced_gap(loud: &[f32], s: f64, e: f64, threshold_db: f32) -> Option<String> {
     if e - s < 1.5 || loud.is_empty() { return None; }
     let (a, b) = ((s / 0.5).ceil() as usize, ((e / 0.5) as usize).min(loud.len()));
     if a >= b { return None; }
-    let voiced = loud[a..b].iter().filter(|&&d| d > -33.0).count();
+    let voiced = loud[a..b].iter().filter(|&&d| d > threshold_db).count();
     if (voiced as f64) * 0.5 < 1.0 { return None; }
     let avg = loud[a..b].iter().sum::<f32>() / (b - a) as f32;
     Some(format!("---- {s:.1}-{e:.1} {avg:.0}dB 【未辨識】有聲音約 {:.0} 秒\n", voiced as f64 * 0.5))

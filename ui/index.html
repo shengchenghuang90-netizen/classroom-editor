@@ -84,7 +84,11 @@
       <div class="mute-panel">
         <div class="panel-title">
           <span>消音清單 <b id="muteCount"></b></span>
-          <button id="applyKeeps" class="primary small hidden">輸出影片</button>
+          <span style="display:flex;align-items:center;gap:8px">
+            <label style="font-size:12px;font-weight:400;display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="onlyUncertain">只看疑似</label>
+            <button id="remuteBtn" class="small ghost hidden" title="用最新消音規則重新分析這部影片">重跑 AI 消音</button>
+            <button id="applyKeeps" class="primary small hidden">輸出影片</button>
+          </span>
         </div>
         <ul id="mutes" class="mutes"><li class="empty">處理完成後會列在這裡</li></ul>
       </div>

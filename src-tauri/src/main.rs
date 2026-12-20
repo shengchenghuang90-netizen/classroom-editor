@@ -251,6 +251,7 @@ struct Config {
 enum TaskKind {
     Process(Option<PathBuf>),
     Render,
+    Remute,
     Reproofread(usize, usize),
     Retranscribe(f64, f64),
 }
@@ -464,6 +465,12 @@ fn finish_setup(st: State<AppState>, work_dir: String, out_dir: String, sysinfo:
     fs::write(wd.join("設定紀錄.json"), serde_json::to_string_pretty(&rec).unwrap()).map_err(|e| e.to_string())
 }
 
+fn ensure_agents_md(wd: &std::path::Path) {
+    if wd.is_dir() && !wd.join("AGENTS.md").exists() {
+        let _ = fs::write(wd.join("AGENTS.md"), strip_first_run(AGENTS_MD));
+    }
+}
+
 fn strip_first_run(s: &str) -> String {
     match (s.find("<!-- 第一次使用：開始 -->"), s.find("<!-- 第一次使用：結束 -->")) {
         (Some(a), Some(b)) if b > a => {
@@ -490,6 +497,7 @@ fn list_jobs(st: State<AppState>) -> Vec<JobSummary> {
         let p = e.path();
         if !p.join(D_ORIG).is_dir() { return None; }
         let id = p.file_name()?.to_string_lossy().into_owned();
+        if id.starts_with('.') || id.starts_with('_') { return None; }
         let has_list = p.join(D_MUTE).join(F_LIST_JSON).exists();
         let ready = has_list && p.join(D_RAW).join(F_RAW_JSON).exists() && p.join(D_RAW).join(F_FIXES).exists();
         let done = p.join(D_FULL).join(F_PREVIEW).exists() && has_list;
@@ -581,7 +589,22 @@ fn save_mutes(app: AppHandle, st: State<AppState>, id: String, mut mutes: Vec<su
 /// 老師確認無誤後，手動觸發輸出影片、字幕與上傳檔。
 #[tauri::command]
 fn render_job(app: AppHandle, st: State<AppState>, id: String) {
-    st.queue.lock().unwrap().push_back((id, TaskKind::Render));
+    let mut q = st.queue.lock().unwrap();
+    if !q.iter().any(|(x, k)| x == &id && matches!(k, TaskKind::Render)) {
+        q.push_back((id, TaskKind::Render));
+    }
+    drop(q);
+    kick(app);
+}
+
+/// 老師手動觸發重跑新版 AI 消音審稿（保留既有逐字稿校對）。
+#[tauri::command]
+fn remute_job(app: AppHandle, st: State<AppState>, id: String) {
+    let mut q = st.queue.lock().unwrap();
+    if !q.iter().any(|(x, k)| x == &id && matches!(k, TaskKind::Remute)) {
+        q.push_back((id, TaskKind::Remute));
+    }
+    drop(q);
     kick(app);
 }
 
@@ -631,6 +654,7 @@ fn kick(app: AppHandle) {
             TaskKind::Process(src) => j.run(src),
             TaskKind::Render => j.orig().ok_or("找不到原始影片".to_string())
                 .and_then(|o| j.probe(&o).and_then(|p| j.render(&o, &p))),
+            TaskKind::Remute => j.remute(),
             TaskKind::Reproofread(s, e) => j.reproofread_range(s, e),
             TaskKind::Retranscribe(s, e) => j.retranscribe_range(s, e),
         })) {
@@ -680,6 +704,9 @@ fn main() {
             if cfg.out_dir.is_empty() {
                 cfg.out_dir = util::home().join("Documents").join("課堂影片－上傳").to_string_lossy().into_owned();
             }
+            if cfg.setup_done {
+                ensure_agents_md(std::path::Path::new(&cfg.work_dir));
+            }
             app.manage(AppState { tools, cfg: Mutex::new(cfg), queue: Mutex::new(VecDeque::new()), running: Mutex::new(false), updating: Mutex::new(HashSet::new()) });
             #[cfg(debug_assertions)]
             if let Ok(p) = std::env::var("CE_AUTORUN") {
@@ -694,7 +721,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_info, system_check, set_config, install, codex_status, codex_login, codex_models,
             pick_folder, pick_videos, pick_pdf, get_kb, save_kb, import_pdf_kb, import_text_kb, get_codex_quota, open_url, transcribe_voice, chat_codex, check_update, check_all_updates, update_tool, install_update, finish_setup, reset_setup, list_jobs, get_job, start_jobs,
-            apply_keeps, update_mutes, save_mutes, render_job, edit_line, reproofread_range, retranscribe_range, retry_job, open_folder, set_out_dir, open_out
+            apply_keeps, update_mutes, save_mutes, render_job, remute_job, edit_line, reproofread_range, retranscribe_range, retry_job, open_folder, set_out_dir, open_out
         ])
         .run(tauri::generate_context!())
         .expect("無法啟動課堂剪輯");

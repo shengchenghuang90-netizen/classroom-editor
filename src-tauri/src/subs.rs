@@ -26,9 +26,26 @@ pub struct Mute {
 }
 
 pub fn to_tw(s: &str) -> String {
-    zhconv::zhconv(s, zhconv::Variant::ZhTW).chars().map(|c| match c {
-        ',' => '，', '?' => '？', '!' => '！', ';' => '；', ':' => '：', _ => c,
-    }).collect()
+    let chars: Vec<char> = zhconv::zhconv(s, zhconv::Variant::ZhTW).chars().collect();
+    let mut out = String::with_capacity(s.len() + 8);
+    for (i, &c) in chars.iter().enumerate() {
+        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+        let next = chars.get(i + 1).copied();
+        let between_ascii_digits = prev.map(|x| x.is_ascii_digit()).unwrap_or(false)
+            && next.map(|x| x.is_ascii_digit()).unwrap_or(false);
+        let mapped = match c {
+            ',' if between_ascii_digits => ',',
+            ':' if between_ascii_digits => ':',
+            ',' => '，',
+            '?' => '？',
+            '!' => '！',
+            ';' => '；',
+            ':' => '：',
+            _ => c,
+        };
+        out.push(mapped);
+    }
+    out
 }
 
 /// 由 whisper.cpp 完整 JSON（-ojf）建出短句。用 Latin-1 解讀以保留被切開的 UTF-8 位元組。
@@ -207,3 +224,23 @@ pub fn ass_preview(ev: &[Ev]) -> String {
 }
 
 pub fn esc(t: &str) -> String { t.replace('\\', "＼").replace('{', "｛").replace('}', "｝").replace('\n', " ") }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_to_tw_preserves_ratios_and_times() {
+        assert_eq!(to_tw("比例是1:2, 時間12:30, 數量1,000!"), "比例是1:2， 時間12:30， 數量1,000！");
+        assert_eq!(to_tw("注意: 這裡很重要?"), "注意： 這裡很重要？");
+    }
+
+    #[test]
+    fn test_split18_and_merge() {
+        let parts = split18("這是一段超過十八個字的化學課堂說明，用來測試自動斷行是否正常。");
+        assert!(parts.len() >= 2);
+        assert!(parts.iter().all(|p| p.chars().count() <= 18));
+        let merged = merge(&[(10.0, 15.0), (12.0, 18.0), (20.0, 22.0)]);
+        assert_eq!(merged, vec![(10.0, 18.0), (20.0, 22.0)]);
+    }
+}

@@ -24,6 +24,9 @@ let isDragging = false;
 let lastClickIdx = -1;
 let editingIdx = -1;
 let userScrollUntil = 0;
+let detailReqSeq = 0;            // 防快速切換影片時 loadDetail 競態覆蓋
+let detailRev = 1;               // 破除重新輸出後 <video> 舊快取
+let onlyUncertain = false;       // 只看疑似消音篩選
 
 /* ---------- 啟動 ---------- */
 async function boot() {
@@ -185,6 +188,7 @@ listen('job', async e => {
   const prevStage = j.stage;
   let state = p.state, stage = p.stage;
   if (p.state === 'done') {
+    liveLines.delete(p.id);
     const list = await invoke('list_jobs');
     const cur = list.find(x => x.id === p.id);
     if (cur && !cur.done && cur.ready) { state = 'ready'; stage = '待確認輸出'; }
@@ -195,6 +199,7 @@ listen('job', async e => {
     $('#jobStage').textContent = p.state === 'running' ? p.msg : '';
     if (p.state !== 'running' || (prevStage === '轉錄' && p.stage !== '轉錄')) {
       if (p.state === 'done' && (p.msg || '').includes('要上傳的影片與字幕')) dirtyText = false;
+      if (hasMuteChanges()) await persistMutesIfNeeded().catch(() => {});
       loadDetail(p.id, true);
     }
     if (p.state === 'error') alert(`「${p.id}」處理時發生問題：\n${p.msg}`);
@@ -224,14 +229,21 @@ listen('lyric', e => {
 });
 
 async function select(id) {
+  if (sel && sel !== id && hasMuteChanges()) {
+    await persistMutesIfNeeded().catch(() => {});
+  }
   sel = id; keepEdits = new Set(); addedMutes = []; dirtyText = false; selRange = null; editingIdx = -1; renderJobs();
   $('#lyrics').innerHTML = '<div class="empty">載入中…</div>';
   await loadDetail(id, false);
 }
 
 async function loadDetail(id, keepTime) {
+  const reqId = ++detailReqSeq;
   const t = $('#video').currentTime;
-  detail = await invoke('get_job', { id });
+  const res = await invoke('get_job', { id });
+  if (reqId !== detailReqSeq || id !== sel) return;
+  detail = res;
+  detailRev++;
   keepEdits = new Set(detail.mutes.filter(m => m.keep).map(m => m.no));
   addedMutes = [];
   selRange = null; editingIdx = -1;
@@ -249,8 +261,10 @@ function setSource(s, t, play) {
   if (!detail || !detail[s]) { v.removeAttribute('src'); v.load(); $('#srcHint').textContent = ''; return; }
   const url = fileSrc(detail[s]);
   const go = () => { v.currentTime = t || 0; if (play) v.play().catch(() => {}); };
-  if (src !== s || v.dataset.url !== url) { src = s; v.dataset.url = url; v.src = url; v.addEventListener('loadedmetadata', go, { once: true }); }
-  else go();
+  if (src !== s || v.dataset.url !== url || v.dataset.rev !== String(detailRev)) {
+    src = s; v.dataset.url = url; v.dataset.rev = String(detailRev);
+    v.src = url; v.load(); v.addEventListener('loadedmetadata', go, { once: true });
+  } else go();
   $('#srcHint').textContent = { muted: '成品：消音後的完整版（尚無字幕）', preview: '字幕版：給老師試看的內嵌字幕版', original: '原聲：原始影片，沒有消音' }[s];
 }
 $$('.src-tabs button[data-src]').forEach(b => b.onclick = () => setSource(b.dataset.src, $('#video').currentTime, !$('#video').paused));
@@ -490,7 +504,8 @@ $('#btnReproof').onclick = async () => {
   dirtyText = true;
   await invoke('reproofread_range', { id: sel, startI, endI });
   selRange = null; paintSelection();
-  Object.assign(jobs.get(sel), { state: 'queued', stage: '排隊中（AI 重校）' }); renderJobs();
+  if (jobs.has(sel)) Object.assign(jobs.get(sel), { state: 'queued', stage: '排隊中（AI 重校）' });
+  renderJobs();
 };
 $('#btnRetrans').onclick = async () => {
   if (!selRange || !detail?.lines.length) return;
@@ -501,7 +516,8 @@ $('#btnRetrans').onclick = async () => {
   dirtyText = true;
   await invoke('retranscribe_range', { id: sel, startS, endS });
   selRange = null; paintSelection();
-  Object.assign(jobs.get(sel), { state: 'queued', stage: '排隊中（重轉錄）' }); renderJobs();
+  if (jobs.has(sel)) Object.assign(jobs.get(sel), { state: 'queued', stage: '排隊中（重轉錄）' });
+  renderJobs();
 };
 
 function renderMutes() {
@@ -509,10 +525,16 @@ function renderMutes() {
   const orig = (detail.mutes || []).map(m => ({ ...m, _isNew: false }));
   const added = addedMutes.map(m => ({ ...m, _isNew: true }));
   const all = [...orig, ...added].sort((a, b) => a.start - b.start);
+  const shown = onlyUncertain ? all.filter(m => !m._isNew && m.uncertain) : all;
   const activeCount = orig.filter(m => !keepEdits.has(m.no)).length + added.length;
   $('#muteCount').textContent = all.length ? `${activeCount} 處` : '';
-  if (!all.length) { ul.innerHTML = `<li class="empty">${detail.lines.length ? '沒有需要消音的地方，點右側逐字稿的「×」可手動消音' : '處理完成後會列在這裡'}</li>`; updateApply(); return; }
-  ul.innerHTML = all.map(m => m._isNew ? `
+  const rb = $('#remuteBtn');
+  if (rb) rb.classList.toggle('hidden', !detail || !detail.lines.length);
+  if (!shown.length) {
+    ul.innerHTML = `<li class="empty">${onlyUncertain && all.length ? '沒有標記為「疑似」的消音項目' : detail.lines.length ? '沒有需要消音的地方，可按上方「重跑 AI 消音」或點右側逐字稿「×」手動消音' : '處理完成後會列在這裡'}</li>`;
+    updateApply(); return;
+  }
+  ul.innerHTML = shown.map(m => m._isNew ? `
     <li data-tmp="${m._tmpId}" class="new-mute">
       <span class="no">新增</span>
       <span><span class="time">${hms(m.start)}–${hms(m.end)}</span>
@@ -595,8 +617,28 @@ $('#applyKeeps').onclick = async () => {
   } else {
     await invoke('render_job', { id: sel });
   }
-  Object.assign(jobs.get(sel), { state: 'queued', stage: '排隊輸出中' }); renderJobs();
+  if (jobs.has(sel)) Object.assign(jobs.get(sel), { state: 'queued', stage: '排隊輸出中' });
+  renderJobs();
 };
+$('#onlyUncertain')?.addEventListener('change', e => {
+  onlyUncertain = e.target.checked;
+  if (detail) renderMutes();
+});
+$('#remuteBtn')?.addEventListener('click', async () => {
+  if (!sel || !detail?.lines.length) return;
+  if (!confirm('將使用最新版消音規則重新分析這部影片（會覆蓋目前的消音清單，保留已校對的逐字稿），確定嗎？')) return;
+  await invoke('remute_job', { id: sel });
+  if (jobs.has(sel)) Object.assign(jobs.get(sel), { state: 'queued', stage: '排隊中（重跑 AI 消音）' });
+  renderJobs();
+});
+window.addEventListener('keydown', ev => {
+  if (ev.target && /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName)) return;
+  const v = $('#video');
+  if (!v || !v.src) return;
+  if (ev.code === 'Space') { ev.preventDefault(); v.paused ? v.play().catch(() => {}) : v.pause(); }
+  else if (ev.code === 'ArrowLeft') { ev.preventDefault(); v.currentTime = Math.max(0, v.currentTime - 5); }
+  else if (ev.code === 'ArrowRight') { ev.preventDefault(); v.currentTime = Math.min(v.duration || 1e9, v.currentTime + 5); }
+});
 
 /* 播放時歌詞與清單跟著走 */
 let lastNow = -1;

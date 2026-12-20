@@ -128,7 +128,7 @@ impl Tools {
     pub fn install(&self, what: &str, model_id: &str, progress: &dyn Fn(f64, &str)) -> Result<(), String> {
         fs::create_dir_all(self.dir()).map_err(|e| e.to_string())?;
         fs::create_dir_all(self.models_dir()).map_err(|e| e.to_string())?;
-        let tmp = self.base.join("download");
+        let tmp = self.base.join(format!("download_{what}"));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
         let r = match what {
@@ -471,6 +471,7 @@ pub fn download(url: &str, dest: &Path, progress: &dyn Fn(f64, &str)) -> Result<
     if total > 0.0 && (got - total).abs() > 1.0 {
         return Err("下載不完整，請重試".into());
     }
+    let _ = fs::remove_file(dest);
     fs::rename(&part, dest).map_err(|e| e.to_string())?;
     progress(100.0, "下載完成");
     Ok(())
