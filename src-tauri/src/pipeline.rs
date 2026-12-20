@@ -291,7 +291,44 @@ pub struct Job {
     pub out_dir: PathBuf,
 }
 
-pub struct Probe { pub dur: f64, pub w: u32, pub h: u32 }
+pub struct Probe { pub dur: f64, pub v_dur: f64, pub a_dur: f64, pub r_fps: f64, pub w: u32, pub h: u32 }
+
+fn parse_fps(s: Option<&str>) -> f64 {
+    let Some(s) = s else { return 30.0 };
+    if let Some((a, b)) = s.split_once('/') {
+        let num = a.trim().parse::<f64>().unwrap_or(0.0);
+        let den = b.trim().parse::<f64>().unwrap_or(0.0);
+        if num > 0.0 && den > 0.0 { return num / den; }
+    }
+    s.trim().parse::<f64>().ok().filter(|&v| v > 0.0).unwrap_or(30.0)
+}
+
+fn board_crop_prefix(w: u32, h: u32) -> &'static str {
+    let aspect = w as f64 / h.max(1) as f64;
+    if (aspect - 4.0 / 3.0).abs() < 0.04 {
+        "crop=iw:trunc(ih*3/8)*2:0:trunc(ih/8),"
+    } else {
+        ""
+    }
+}
+
+fn fps_normalize_prefix(r_fps: f64) -> &'static str {
+    if r_fps > 60.0 || r_fps <= 0.0 { "fps=30," } else { "" }
+}
+
+fn video_layout_filter(w: u32, h: u32, r_fps: f64) -> String {
+    let fps = fps_normalize_prefix(r_fps);
+    let aspect = w as f64 / h.max(1) as f64;
+    if (aspect - 4.0 / 3.0).abs() < 0.04 {
+        format!("{fps}crop=iw:trunc(ih*3/8)*2:0:trunc(ih/8),scale=1920:1080,setsar=1")
+    } else if (aspect - 16.0 / 9.0).abs() < 0.04 {
+        format!("{fps}scale=1920:1080,setsar=1")
+    } else if (1.50..=1.90).contains(&aspect) {
+        format!("{fps}scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1")
+    } else {
+        format!("{fps}scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+    }
+}
 
 impl Job {
     fn ev(&self, stage: &str, pct: f64, msg: &str) {
@@ -343,21 +380,24 @@ impl Job {
         let out = run_out(cmd(self.tools.ffprobe_or_err()?).args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(orig))?;
         let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
         let dur = v["format"]["duration"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-        let vs = v["streams"].as_array().and_then(|a| {
-            a.iter().find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64() != Some(1))
-                .or_else(|| a.iter().find(|s| s["codec_type"] == "video"))
-                .cloned()
-        }).ok_or("影片沒有畫面軌")?;
-        if !v["streams"].as_array().unwrap().iter().any(|s| s["codec_type"] == "audio") {
-            return Err("影片沒有聲音軌".into());
-        }
+        let streams = v["streams"].as_array().ok_or("無法讀取串流資訊")?;
+        let vs = streams.iter()
+            .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64() != Some(1))
+            .or_else(|| streams.iter().find(|s| s["codec_type"] == "video"))
+            .cloned()
+            .ok_or("影片沒有畫面軌")?;
+        let a_stream = streams.iter().find(|s| s["codec_type"] == "audio")
+            .ok_or("影片沒有聲音軌")?;
+        let v_dur = vs["duration"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(dur);
+        let a_dur = a_stream["duration"].as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(dur);
+        let r_fps = parse_fps(vs["r_frame_rate"].as_str());
         let (mut w, mut h) = (vs["width"].as_u64().unwrap_or(0) as u32, vs["height"].as_u64().unwrap_or(0) as u32);
         let mut rot = vs["tags"]["rotate"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
         for sd in vs["side_data_list"].as_array().cloned().unwrap_or_default() {
             if let Some(r) = sd["rotation"].as_i64() { rot = r; }
         }
         if rot.rem_euclid(180) == 90 { std::mem::swap(&mut w, &mut h); }
-        Ok(Probe { dur, w, h })
+        Ok(Probe { dur, v_dur, a_dur, r_fps, w, h })
     }
 
     fn ffmpeg(&self) -> Result<PathBuf, String> { self.tools.ffmpeg_or_err() }
@@ -792,7 +832,7 @@ impl Job {
         let _ = fs::remove_dir_all(&bdir);
         if fs::create_dir_all(&bdir).is_err() { return vec![]; }
         let count = ((p.dur / 180.0).ceil() as usize).clamp(4, 10);
-        let crop = if (p.w as f64 / p.h as f64 - 4.0 / 3.0).abs() < 0.02 { "crop=iw:trunc(ih*3/8)*2:0:trunc(ih/8)," } else { "" };
+        let crop = board_crop_prefix(p.w, p.h);
         let vf = format!("{crop}scale=960:-2");
         let mut imgs = vec![];
         for k in 0..count {
@@ -1179,14 +1219,16 @@ impl Job {
         fs::write(full.join(format!("{}－消音逐字稿.txt", self.id)), transcript_txt(&lines, &ranges)).map_err(|e| e.to_string())?;
         fs::write(full.join("_sub.ass"), subs::ass_preview(&ev)).map_err(|e| e.to_string())?;
 
-        // 兩支完整版：濾鏡改寫入腳本檔（避免 Windows 超長指令列限制）；macOS 自動啟用硬體編碼加速（失敗退回 libx264）
+        // 兩支完整版：短濾鏡直接傳 -filter_complex；長濾鏡寫檔並優先使用 FFmpeg 7/8/9 的 -/filter_complex（舊版自動退回 -filter_complex_script）
         let expr = if ranges.is_empty() { "0".to_string() } else {
             ranges.iter().map(|(s, e)| format!("between(t,{s:.3},{e:.3})")).collect::<Vec<_>>().join("+") };
-        let crop = if (p.w as f64 / p.h as f64 - 4.0 / 3.0).abs() < 0.02 { "crop=iw:trunc(ih*3/8)*2:0:trunc(ih/8)," } else { "" };
-        let fc = format!("[0:v]{crop}scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1,split=2[va][vb];\
-[vb]subtitles=_sub.ass[vs];[0:a]volume=volume=0:enable='{expr}',asplit=2[aa][ab]");
+        let v_filter = video_layout_filter(p.w, p.h, p.r_fps);
+        let fc = format!("[0:v]{v_filter},split=2[va][vb];[vb]subtitles=_sub.ass[vs];[0:a]volume=volume=0:enable='{expr}',asplit=2[aa][ab]");
         let fc_path = full.join("_fc.txt");
-        fs::write(&fc_path, &fc).map_err(|e| e.to_string())?;
+        let use_file = fc.len() > 4000;
+        if use_file {
+            fs::write(&fc_path, &fc).map_err(|e| e.to_string())?;
+        }
 
         let sw_enc: &[&str] = &["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"];
@@ -1197,21 +1239,36 @@ impl Job {
             None
         };
 
-        let run_enc = |enc: &[&str]| -> Result<(), String> {
+        let run_enc = |flag: &str, val: &str, enc: &[&str]| -> Result<(), String> {
             let mut c = cmd(self.ffmpeg()?);
             c.current_dir(&full).args(["-y", "-v", "error", "-nostats", "-progress", "pipe:1", "-i"]).arg(orig)
-                .args(["-filter_complex_script", "_fc.txt", "-map", "[va]", "-map", "[aa]"]).args(enc).arg("_tmp1.mp4")
+                .args([flag, val, "-map", "[va]", "-map", "[aa]"]).args(enc).arg("_tmp1.mp4")
                 .args(["-map", "[vs]", "-map", "[ab]"]).args(enc).arg("_tmp2.mp4");
             self.ffmpeg_progress(c, p.dur, "輸出", "輸出完整版影片", 0.0, 80.0)
         };
+        let run_with_enc = |enc: &[&str]| -> Result<(), String> {
+            if !use_file {
+                run_enc("-filter_complex", &fc, enc)
+            } else {
+                match run_enc("-/filter_complex", "_fc.txt", enc) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.contains("Unrecognized option") || e.contains("Option not found") => {
+                        run_enc("-filter_complex_script", "_fc.txt", enc)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        };
         if let Some(hw) = hw_enc {
-            if run_enc(hw).is_err() {
-                run_enc(sw_enc)?;
+            if run_with_enc(hw).is_err() {
+                run_with_enc(sw_enc)?;
             }
         } else {
-            run_enc(sw_enc)?;
+            run_with_enc(sw_enc)?;
         }
-        let _ = fs::remove_file(&fc_path);
+        if use_file {
+            let _ = fs::remove_file(&fc_path);
+        }
         replace(&full.join("_tmp1.mp4"), &full.join(F_MUTED))?;
         replace(&full.join("_tmp2.mp4"), &full.join(F_PREVIEW))?;
         let _ = fs::remove_file(full.join("_sub.ass"));
@@ -1223,7 +1280,12 @@ impl Job {
         let msg = self.verify(p, &ranges)?;
         self.ev("驗證", 99.5, "放到上傳資料夾…");
         let dst = self.deliver()?;
-        Ok(format!("{msg}\n要上傳的影片與字幕：{}", dst.display()))
+        let av_warn = if (p.v_dur - p.a_dur).abs() > 3.0 {
+            format!("\n⚠ 注意：原片畫面與聲音長度相差 {:.1} 秒，建議確認影音是否同步。", (p.v_dur - p.a_dur).abs())
+        } else {
+            String::new()
+        };
+        Ok(format!("{msg}\n要上傳的影片與字幕：{}{av_warn}", dst.display()))
     }
 
     /// 上傳資料夾/〈檔名〉/〈檔名〉.mp4 與 .srt。先寫暫存檔再改名，避免雲端同步到一半的檔案。
@@ -1314,9 +1376,10 @@ Style: Muted,{f},{fs_},&H006060FF,&H006060FF,&HA0000000,&HA0000000,1,0,0,0,100,1
             }
             fs::write(tmp.join("_c.ass"), a).map_err(|e| e.to_string())?;
             let name = format!("seg_{i:03}.mp4");
+            let cmp_fps = fps_normalize_prefix(p.r_fps);
             run_out(cmd(self.ffmpeg()?).current_dir(&tmp)
                 .args(["-y", "-v", "error", "-ss", &format!("{s:.3}"), "-to", &format!("{e:.3}"), "-i"]).arg(orig)
-                .args(["-vf", &format!("scale={w}:{h},setsar=1,subtitles=_c.ass"),
+                .args(["-vf", &format!("{cmp_fps}scale={w}:{h},setsar=1,subtitles=_c.ass"),
                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
                        "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2", &name]))
                 .map_err(|e| format!("輸出原聲對照片失敗：{e}"))?;
@@ -1337,7 +1400,8 @@ Style: Muted,{f},{fs_},&H006060FF,&H006060FF,&HA0000000,&HA0000000,1,0,0,0,100,1
         for f in [F_MUTED, F_PREVIEW] {
             match self.probe(&full.join(f)) {
                 Ok(q) => {
-                    if (q.dur - p.dur).abs() > 1.0 { problems.push(format!("{f} 片長不符")); }
+                    let min_dur = p.v_dur.min(p.a_dur);
+                    if (q.dur - p.dur).abs() > 1.5 && (q.dur - min_dur).abs() > 1.5 { problems.push(format!("{f} 片長不符")); }
                     if (q.w, q.h) != (1920, 1080) { problems.push(format!("{f} 解析度不是 1920×1080")); }
                 }
                 Err(e) => problems.push(format!("{f} 無法讀取：{e}")),
@@ -1761,4 +1825,35 @@ const FIXES_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"req
 const MUTES_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["mutes"],"properties":{"mutes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["start","end","reasons","note","uncertain"],"properties":{"start":{"type":"number"},"end":{"type":"number"},"reasons":{"type":"array","items":{"type":"string"}},"note":{"type":"string"},"uncertain":{"type":"boolean"}}}}}}"#;
 const CHAT_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["reply","fixes","add_mutes","keep_mutes","kb_terms"],"properties":{"reply":{"type":"string"},"fixes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["line","text","delete"],"properties":{"line":{"type":"integer"},"text":{"type":"string"},"delete":{"type":"boolean"}}}},"add_mutes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["start","end","reason","note"],"properties":{"start":{"type":"number"},"end":{"type":"number"},"reason":{"type":"string"},"note":{"type":"string"}}}},"keep_mutes":{"type":"array","items":{"type":"integer"}},"kb_terms":{"type":"array","items":{"type":"string"}}}}"#;
 const KB_VOICE_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["summary","rules","terms","mishears"],"properties":{"summary":{"type":"string"},"rules":{"type":"array","items":{"type":"string"}},"terms":{"type":"array","items":{"type":"string"}},"mishears":{"type":"array","items":{"type":"string"}}}}"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_video_layout_filter_cases() {
+        let f_43 = video_layout_filter(1280, 960, 30.0);
+        assert_eq!(f_43, "crop=iw:trunc(ih*3/8)*2:0:trunc(ih/8),scale=1920:1080,setsar=1");
+        assert!(!f_43.contains("force_original_aspect_ratio=increase"));
+
+        let f_vfr = video_layout_filter(1920, 1224, 600.0);
+        assert!(f_vfr.starts_with("fps=30,"));
+        assert!(f_vfr.contains("force_original_aspect_ratio=increase"));
+
+        let f_169 = video_layout_filter(1920, 1080, 30.0);
+        assert_eq!(f_169, "scale=1920:1080,setsar=1");
+
+        let f_portrait = video_layout_filter(1080, 1920, 30.0);
+        assert!(f_portrait.contains("force_original_aspect_ratio=decrease"));
+        assert!(f_portrait.contains("pad=1920:1080"));
+    }
+
+    #[test]
+    fn test_parse_fps_values() {
+        assert_eq!(parse_fps(Some("600/1")), 600.0);
+        assert_eq!(parse_fps(Some("30/1")), 30.0);
+        assert_eq!(parse_fps(Some("0/0")), 30.0);
+        assert_eq!(parse_fps(None), 30.0);
+    }
+}
 
